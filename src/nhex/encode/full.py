@@ -1,0 +1,819 @@
+"""
+nhex.encode.full: Engine v3 canonical full-state encoder, action<->policy mapping,
+and exact C6 rotational augmentation (supporting Hegemony, Borgo & future armies).
+
+Canonical perspective (`me = state[META_PLAYER]`, `opp = 3 - me`):
+  * board_feats    : float32[N, 19, 74]  (effective attacks/init + signed buff deltas + flags)
+  * my_hand_feats  : float32[N, 3, 74]
+  * my_hand_mask   : bool[N, 3]
+  * opp_hand_feats : float32[N, 3, 74]
+  * opp_hand_mask  : bool[N, 3]
+  * deck_stats     : float32[N, 2, K, 3] (K = drawable tile types across all armies)
+  * global_feats   : float32[N, 34]
+
+Policy space (POLICY_SIZE = 482):
+  * 0..2     : ACT_DISCARD(hand_idx)
+  * 3..5     : ACT_TOKEN(hand_idx)
+  * 6        : ACT_END
+  * 7..25    : ACT_CELL(cell)                 (board move / target / src / push / medic)
+  * 26..139  : ACT_MOVE(cell, rot)            (move dst+rot OR QM unit+dir)
+  * 140..481 : ACT_PLACE(hand_idx, cell, rot)
+"""
+from __future__ import annotations
+
+from typing import NamedTuple
+
+import numpy as np
+from numba import njit, prange
+
+from .. import board, defs
+from ..engine import battle, rules
+from ..tiles import (
+    ATTACK_ROT,
+    CAT_HQ,
+    CAT_MODULE,
+    CAT_UNIT,
+    CATEGORY,
+    DRAWABLE_ANY,
+    HAS_MEDIC,
+    HAS_MOD_INIT,
+    HAS_MOD_MELEE,
+    HAS_MOD_RANGED,
+    HAS_QM,
+    HAS_TRANSPORT,
+    HP,
+    INIT_MASK,
+    IS_MOBILE,
+    MOD_INIT_ROT,
+    MOD_MEDIC_ROT,
+    MOD_MELEE_ROT,
+    MOD_QM_ROT,
+    MOD_RANGED_ROT,
+    MOD_TRANSPORT_ROT,
+    N_TYPES,
+    NET_ROT,
+    PIERCING_ROT,
+    RANGED_ROT,
+    ROT_PERIOD,
+    SHIELD_ROT,
+    TOKEN_KIND,
+    UNIT_TYPES,
+)
+
+# --------------------------------------------------------------------------- #
+# Policy index layout (482 fixed canonical slots)
+# --------------------------------------------------------------------------- #
+POL_DISCARD_OFF = 0
+POL_TOKEN_OFF = POL_DISCARD_OFF + defs.HAND_SIZE                    # 3
+POL_END_IDX = POL_TOKEN_OFF + defs.HAND_SIZE                        # 6
+POL_CELL_OFF = POL_END_IDX + 1                                      # 7
+POL_MOVE_OFF = POL_CELL_OFF + defs.N_CELLS                          # 26
+POL_PLACE_OFF = POL_MOVE_OFF + defs.N_CELLS * defs.N_ROTS           # 140
+POLICY_SIZE = POL_PLACE_OFF + defs.HAND_SIZE * defs.N_CELLS * defs.N_ROTS  # 482
+
+assert POLICY_SIZE == 482
+
+# --------------------------------------------------------------------------- #
+# Shared tile feature schema (74 floats per tile)
+# --------------------------------------------------------------------------- #
+N_INIT_SLOTS = defs.MAX_INITIATIVE + 1   # 8
+ATK_NORM = 4.0                           # keeps strong resolution for typical 1..4 attacks
+BUFF_NORM = 3.0
+MAX_UNIT_HP = float(max(2, int(HP[UNIT_TYPES].max())))
+HQ_MAX_HP = 20.0
+
+TF_INIT_OFF = 0                          # 8:  0..7   (effective initiative levels)
+TF_MELEE_OFF = TF_INIT_OFF + N_INIT_SLOTS          # 6:  8..13  (effective melee / 4)
+TF_RANGED_OFF = TF_MELEE_OFF + defs.ATTACKS_LEN    # 6: 14..19  (effective ranged / 4)
+TF_PIERCING_OFF = TF_RANGED_OFF + defs.ATTACKS_LEN # 6: 20..25  (effective piercing / 4)
+TF_NET_OFF = TF_PIERCING_OFF + defs.ATTACKS_LEN    # 6: 26..31  (directional net)
+TF_SHIELD_OFF = TF_NET_OFF + defs.ATTACKS_LEN      # 6: 32..37  (directional shield)
+TF_MOD_CONN_OFF = TF_SHIELD_OFF + defs.ATTACKS_LEN # 6: 38..43  (module/HQ connection dirs)
+TF_MOD_TYPE_OFF = TF_MOD_CONN_OFF + defs.N_DIRS    # 6: 44..49  [melee, ranged, init, tr, med, qm]
+TF_OWNER_OFF = TF_MOD_TYPE_OFF + 6                 # 2: 50..51  [is_me, is_opp]
+TF_CAT_OFF = TF_OWNER_OFF + 2                      # 3: 52..54  [is_hq, is_unit, is_module]
+TF_TOK_OFF = TF_CAT_OFF + 3                        # 5: 55..59  [battle, move, sniper, push, grenade]
+TF_UNIT_HP = TF_TOK_OFF + 5                        # 1: 60
+TF_DMG_NORM = TF_UNIT_HP + 1                       # 1: 61
+TF_REM_RATIO = TF_DMG_NORM + 1                     # 1: 62
+TF_PENDING_DMG = TF_REM_RATIO + 1                  # 1: 63
+TF_BUFF_MELEE = TF_PENDING_DMG + 1                 # 1: 64      (signed buff_melee / 3)
+TF_BUFF_RANGED = TF_BUFF_MELEE + 1                 # 1: 65      (signed buff_ranged / 3)
+TF_BUFF_INIT = TF_BUFF_RANGED + 1                  # 1: 66      (signed buff_init / 3)
+TF_IS_NETTED = TF_BUFF_INIT + 1                    # 1: 67
+TF_IS_MOBILE = TF_IS_NETTED + 1                    # 1: 68
+TF_AVAIL_TR = TF_IS_MOBILE + 1                     # 1: 69
+TF_AVAIL_MOB = TF_AVAIL_TR + 1                     # 1: 70
+TF_HAS_MEDIC = TF_AVAIL_MOB + 1                    # 1: 71
+TF_HAS_QM = TF_HAS_MEDIC + 1                       # 1: 72
+TF_IS_SELECTED = TF_HAS_QM + 1                     # 1: 73
+TILE_FEAT_DIM = TF_IS_SELECTED + 1                 # 74
+
+assert TILE_FEAT_DIM == 74
+
+# --------------------------------------------------------------------------- #
+# Global feature schema (35 floats)
+# --------------------------------------------------------------------------- #
+GLOBAL_FEAT_DIM = 35
+DECK_STAT_DIM = 3  # [count_norm, p_single, p_next_draw]
+
+# Union of all drawable tile types across all armies (used by DeckSetEncoder)
+DECK_TILE_TYPES = np.flatnonzero(DRAWABLE_ANY > 0).astype(np.int8)
+DECK_TILE_TYPES.setflags(write=False)
+N_DECK_TYPES = len(DECK_TILE_TYPES)
+
+
+# Precomputed module-connection direction mask [N_TYPES, N_ROTS, N_DIRS]
+def _build_mod_conn_rot() -> np.ndarray:
+    arr = (
+        (MOD_MELEE_ROT > 0)
+        | (MOD_RANGED_ROT > 0)
+        | (MOD_INIT_ROT > 0)
+        | (MOD_TRANSPORT_ROT > 0)
+        | (MOD_MEDIC_ROT > 0)
+        | (MOD_QM_ROT > 0)
+    ).astype(np.int8)
+    arr.flags.writeable = False
+    return arr
+
+
+MOD_CONN_ROT = _build_mod_conn_rot()
+
+
+def build_deck_tile_base_feats(owner_slot: int) -> np.ndarray:
+    """
+    Build static float32[N_DECK_TYPES, TILE_FEAT_DIM] features for every drawable
+    tile type (at rot=0, dmg=0, unbuffed), setting owner channel `owner_slot` (0=me, 1=opp).
+    """
+    feats = np.zeros((N_DECK_TYPES, TILE_FEAT_DIM), dtype=np.float32)
+    for k, t in enumerate(DECK_TILE_TYPES.tolist()):
+        _write_tile_feat(
+            feats[k], t, 0, 0, 0, owner_slot,
+            0, 0, 0, 0, 0, 0, 0, 0, 0,
+        )
+    return feats
+
+
+class EncodedBatch(NamedTuple):
+    board_feats: np.ndarray      # float32[N, 19, 74]
+    my_hand_feats: np.ndarray    # float32[N, 3, 74]
+    my_hand_mask: np.ndarray     # bool[N, 3]
+    opp_hand_feats: np.ndarray   # float32[N, 3, 74]
+    opp_hand_mask: np.ndarray    # bool[N, 3]
+    deck_stats: np.ndarray       # float32[N, 2, N_DECK_TYPES, 3]
+    global_feats: np.ndarray     # float32[N, 34]
+
+
+# --------------------------------------------------------------------------- #
+# Action <-> policy index conversion (Numba)
+# --------------------------------------------------------------------------- #
+@njit(cache=True, nogil=True)
+def action_to_policy_idx(action) -> int:
+    kind = int(action[defs.ACT_KIND])
+    if kind == defs.ACT_DISCARD:
+        return POL_DISCARD_OFF + int(action[defs.ACT_HAND])
+    if kind == defs.ACT_TOKEN:
+        return POL_TOKEN_OFF + int(action[defs.ACT_HAND])
+    if kind == defs.ACT_END:
+        return POL_END_IDX
+    if kind == defs.ACT_SELECT:
+        return POL_CELL_OFF + int(action[defs.ACT_CELL])
+    if kind == defs.ACT_MOVE:
+        c = int(action[defs.ACT_CELL])
+        r = int(action[defs.ACT_ROT])
+        return POL_MOVE_OFF + c * defs.N_ROTS + r
+    if kind == defs.ACT_PLACE:
+        h = int(action[defs.ACT_HAND])
+        c = int(action[defs.ACT_CELL])
+        r = int(action[defs.ACT_ROT])
+        return POL_PLACE_OFF + (h * defs.N_CELLS + c) * defs.N_ROTS + r
+    return -1
+
+
+@njit(cache=True, nogil=True)
+def policy_idx_to_action(idx: int, out_action) -> None:
+    if idx < POL_TOKEN_OFF:
+        out_action[defs.ACT_KIND] = defs.ACT_DISCARD
+        out_action[defs.ACT_HAND] = idx - POL_DISCARD_OFF
+        out_action[defs.ACT_CELL] = defs.ACT_NONE
+        out_action[defs.ACT_ROT] = defs.ACT_NONE
+    elif idx < POL_END_IDX:
+        out_action[defs.ACT_KIND] = defs.ACT_TOKEN
+        out_action[defs.ACT_HAND] = idx - POL_TOKEN_OFF
+        out_action[defs.ACT_CELL] = defs.ACT_NONE
+        out_action[defs.ACT_ROT] = defs.ACT_NONE
+    elif idx == POL_END_IDX:
+        out_action[defs.ACT_KIND] = defs.ACT_END
+        out_action[defs.ACT_HAND] = defs.ACT_NONE
+        out_action[defs.ACT_CELL] = defs.ACT_NONE
+        out_action[defs.ACT_ROT] = defs.ACT_NONE
+    elif idx < POL_MOVE_OFF:
+        out_action[defs.ACT_KIND] = defs.ACT_SELECT
+        out_action[defs.ACT_HAND] = defs.ACT_NONE
+        out_action[defs.ACT_CELL] = idx - POL_CELL_OFF
+        out_action[defs.ACT_ROT] = defs.ACT_NONE
+    elif idx < POL_PLACE_OFF:
+        rem = idx - POL_MOVE_OFF
+        r = rem % defs.N_ROTS
+        c = rem // defs.N_ROTS
+        out_action[defs.ACT_KIND] = defs.ACT_MOVE
+        out_action[defs.ACT_HAND] = defs.ACT_NONE
+        out_action[defs.ACT_CELL] = c
+        out_action[defs.ACT_ROT] = r
+    else:
+        rem = idx - POL_PLACE_OFF
+        r = rem % defs.N_ROTS
+        rem //= defs.N_ROTS
+        c = rem % defs.N_CELLS
+        h = rem // defs.N_CELLS
+        out_action[defs.ACT_KIND] = defs.ACT_PLACE
+        out_action[defs.ACT_HAND] = h
+        out_action[defs.ACT_CELL] = c
+        out_action[defs.ACT_ROT] = r
+
+
+@njit(cache=True, nogil=True)
+def legal_policy_mask(state, actions_buf, mask_out) -> int:
+    for i in range(POLICY_SIZE):
+        mask_out[i] = False
+    n = rules.legal_actions(state, actions_buf)
+    if n <= 0:
+        return n
+    for k in range(n):
+        idx = action_to_policy_idx(actions_buf[k])
+        if 0 <= idx < POLICY_SIZE:
+            mask_out[idx] = True
+    return n
+
+
+def legal_policy_masks_batch(states_batch: np.ndarray) -> np.ndarray:
+    states = np.asarray(states_batch, dtype=np.int8)
+    n = states.shape[0]
+    masks = np.zeros((n, POLICY_SIZE), dtype=np.bool_)
+    _legal_masks_batch_jit(states, masks)
+    return masks
+
+
+@njit(cache=True, nogil=True, parallel=True)
+def _legal_masks_batch_jit(states, masks_out):
+    n = states.shape[0]
+    for i in prange(n):
+        actions_buf = np.empty((defs.MAX_LEGAL_ACTIONS, defs.ACTION_LEN), dtype=np.int8)
+        legal_policy_mask(states[i], actions_buf, masks_out[i])
+
+
+# --------------------------------------------------------------------------- #
+# Full-state Numba encoder
+# --------------------------------------------------------------------------- #
+@njit(cache=True, nogil=True)
+def _write_tile_feat(
+    out_row,
+    tile_type: int,
+    rot: int,
+    dmg: int,
+    pending_dmg: int,
+    owner_slot: int,
+    buff_m: int,
+    buff_r: int,
+    buff_i: int,
+    is_netted: int,
+    avail_tr: int,
+    avail_mob: int,
+    has_med: int,
+    has_qm: int,
+    is_selected: int,
+):
+    for f in range(TILE_FEAT_DIM):
+        out_row[f] = 0.0
+    if tile_type == defs.T_NONE:
+        return
+
+    # 1. Effective initiative levels (shifted by buff_i; NOT zeroed by net!)
+    emask = battle.eff_init_mask(tile_type, buff_i)
+    for lvl in range(N_INIT_SLOTS):
+        if (emask >> lvl) & 1:
+            out_row[TF_INIT_OFF + lvl] = 1.0
+
+    # 2. Effective directional attacks (base + buff where base > 0; NOT zeroed by net!)
+    for d in range(defs.ATTACKS_LEN):
+        bm = int(ATTACK_ROT[tile_type, rot, d])
+        if bm > 0:
+            v = bm + buff_m
+            if v < 0:
+                v = 0
+            out_row[TF_MELEE_OFF + d] = float(v) / ATK_NORM
+
+        br = int(RANGED_ROT[tile_type, rot, d])
+        if br > 0:
+            v = br + buff_r
+            if v < 0:
+                v = 0
+            out_row[TF_RANGED_OFF + d] = float(v) / ATK_NORM
+
+        bp = int(PIERCING_ROT[tile_type, rot, d])
+        if bp > 0:
+            v = bp + buff_r
+            if v < 0:
+                v = 0
+            out_row[TF_PIERCING_OFF + d] = float(v) / ATK_NORM
+
+        if NET_ROT[tile_type, rot, d] > 0:
+            out_row[TF_NET_OFF + d] = 1.0
+        if SHIELD_ROT[tile_type, rot, d] > 0:
+            out_row[TF_SHIELD_OFF + d] = 1.0
+        if MOD_CONN_ROT[tile_type, rot, d] > 0:
+            out_row[TF_MOD_CONN_OFF + d] = 1.0
+
+    # 3. Module capability flags
+    if HAS_MOD_MELEE[tile_type]:
+        out_row[TF_MOD_TYPE_OFF + 0] = 1.0
+    if HAS_MOD_RANGED[tile_type]:
+        out_row[TF_MOD_TYPE_OFF + 1] = 1.0
+    if HAS_MOD_INIT[tile_type]:
+        out_row[TF_MOD_TYPE_OFF + 2] = 1.0
+    if HAS_TRANSPORT[tile_type]:
+        out_row[TF_MOD_TYPE_OFF + 3] = 1.0
+    if HAS_MEDIC[tile_type]:
+        out_row[TF_MOD_TYPE_OFF + 4] = 1.0
+    if HAS_QM[tile_type]:
+        out_row[TF_MOD_TYPE_OFF + 5] = 1.0
+
+    # 4. Owner & category
+    out_row[TF_OWNER_OFF + owner_slot] = 1.0
+    cat = int(CATEGORY[tile_type])
+    is_hq = cat == CAT_HQ
+    if is_hq:
+        out_row[TF_CAT_OFF + 0] = 1.0
+    elif cat == CAT_UNIT:
+        out_row[TF_CAT_OFF + 1] = 1.0
+    elif cat == CAT_MODULE:
+        out_row[TF_CAT_OFF + 2] = 1.0
+
+    # 5. Instant action token one-hot
+    tk = int(TOKEN_KIND[tile_type])
+    if 1 <= tk <= 5:
+        out_row[TF_TOK_OFF + (tk - 1)] = 1.0
+
+    # 6. HP, damage & pending battle damage
+    hp = float(HP[tile_type])
+    if hp > 0.0:
+        unit_hp = hp if hp < MAX_UNIT_HP else MAX_UNIT_HP
+        out_row[TF_UNIT_HP] = unit_hp / MAX_UNIT_HP
+        dmg_scale = HQ_MAX_HP if is_hq else MAX_UNIT_HP
+        out_row[TF_DMG_NORM] = float(dmg) / dmg_scale
+        out_row[TF_PENDING_DMG] = float(pending_dmg) / dmg_scale
+        rem = hp - float(dmg)
+        if rem < 0.0:
+            rem = 0.0
+        out_row[TF_REM_RATIO] = rem / hp
+
+    # 7. Signed buff deltas & dynamic board flags
+    out_row[TF_BUFF_MELEE] = float(buff_m) / BUFF_NORM
+    out_row[TF_BUFF_RANGED] = float(buff_r) / BUFF_NORM
+    out_row[TF_BUFF_INIT] = float(buff_i) / BUFF_NORM
+    if is_netted != 0:
+        out_row[TF_IS_NETTED] = 1.0
+    if IS_MOBILE[tile_type]:
+        out_row[TF_IS_MOBILE] = 1.0
+    if avail_tr != 0:
+        out_row[TF_AVAIL_TR] = 1.0
+    if avail_mob != 0:
+        out_row[TF_AVAIL_MOB] = 1.0
+    if has_med != 0:
+        out_row[TF_HAS_MEDIC] = 1.0
+    if has_qm != 0:
+        out_row[TF_HAS_QM] = 1.0
+    if is_selected != 0:
+        out_row[TF_IS_SELECTED] = 1.0
+
+
+@njit(cache=True, nogil=True)
+def _hypergeom_at_least_one(total_n: int, copies_c: int, draw_k: int) -> float:
+    if total_n <= 0 or copies_c <= 0 or draw_k <= 0:
+        return 0.0
+    if copies_c > total_n - draw_k:
+        return 1.0
+    p_none = 1.0
+    for j in range(draw_k):
+        p_none *= float(total_n - copies_c - j) / float(total_n - j)
+    res = 1.0 - p_none
+    if res < 0.0:
+        return 0.0
+    if res > 1.0:
+        return 1.0
+    return res
+
+
+@njit(cache=True, nogil=True)
+def _fill_deck_stats(state, player: int, out_deck_stats) -> int:
+    p_idx = player - 1
+    pile_off = defs.PILES_OFF + p_idx * defs.PILE_LEN
+    ptr = int(state[defs.PILE_PTR_OFF + p_idx])
+    hand_len = int(state[defs.HAND_LEN_OFF + p_idx])
+
+    unseen_start = ptr + hand_len
+    deck_left = defs.PILE_LEN - unseen_start
+
+    counts = np.zeros(N_TYPES, dtype=np.int16)
+    for pos in range(unseen_start, defs.PILE_LEN):
+        counts[state[pile_off + pos]] += 1
+
+    draw_need = defs.HAND_SIZE - hand_len
+    if draw_need < 1:
+        draw_need = 1
+    draw_k = draw_need if draw_need < deck_left else deck_left
+
+    inv_deck_len = 1.0 / float(defs.DECK_LEN)
+    inv_left = 1.0 / float(deck_left) if deck_left > 0 else 0.0
+
+    for k in range(N_DECK_TYPES):
+        t = DECK_TILE_TYPES[k]
+        c = int(counts[t])
+        out_deck_stats[k, 0] = float(c) * inv_deck_len
+        out_deck_stats[k, 1] = float(c) * inv_left
+        out_deck_stats[k, 2] = _hypergeom_at_least_one(deck_left, c, draw_k)
+
+    return deck_left
+
+
+@njit(cache=True, nogil=True)
+def _effective_hq_hp(state, player: int) -> float:
+    hp = rules.hq_hp(state, player)
+    if hp > 0:
+        return float(hp)
+    if rules._has_hq_in_hand(state, player):
+        return HQ_MAX_HP
+    return 0.0
+
+
+@njit(cache=True, nogil=True)
+def encode_single_state(
+    state,
+    board_out,
+    my_hand_out,
+    my_hand_mask_out,
+    opp_hand_out,
+    opp_hand_mask_out,
+    deck_stats_out,
+    global_out,
+):
+    me = int(state[defs.META_PLAYER])
+    opp = 3 - me
+
+    cells = state[defs.BOARD_OFF: defs.BOARD_OFF + defs.BOARD_LEN].reshape(defs.N_CELLS, defs.CELL_BYTES)
+    pending = state[defs.PENDING_DMG_OFF: defs.PENDING_DMG_OFF + defs.PENDING_DMG_LEN]
+
+    is_netted = np.empty(defs.N_CELLS, dtype=np.int8)
+    buff_m = np.empty(defs.N_CELLS, dtype=np.int8)
+    buff_r = np.empty(defs.N_CELLS, dtype=np.int8)
+    buff_i = np.empty(defs.N_CELLS, dtype=np.int8)
+    has_tr = np.empty(defs.N_CELLS, dtype=np.int8)
+    has_med = np.empty(defs.N_CELLS, dtype=np.int8)
+    has_qm = np.empty(defs.N_CELLS, dtype=np.int8)
+    battle.compute_board_modifiers(cells, is_netted, buff_m, buff_r, buff_i, has_tr, has_med, has_qm)
+
+    src_sel = int(state[defs.META_SRC_CELL])
+    aux_sel = int(state[defs.META_AUX_CELL])
+    in_battle = int(state[defs.META_BATTLE_INIT]) >= 0
+
+    # 1. Board (19 cells, canonical owner: 0=me, 1=opp)
+    for c in range(defs.N_CELLS):
+        t = int(cells[c, defs.COL_TYPE])
+        if t == defs.T_NONE:
+            for f in range(TILE_FEAT_DIM):
+                board_out[c, f] = 0.0
+            continue
+        owner = int(cells[c, defs.COL_OWNER])
+        rot = int(cells[c, defs.COL_ROT])
+        dmg = int(cells[c, defs.COL_DMG])
+        flags = int(cells[c, defs.COL_FLAGS])
+        owner_slot = 0 if owner == me else 1
+
+        avail_tr = 1 if ((not in_battle) and has_tr[c] != 0 and is_netted[c] == 0 and (flags & defs.CFLAG_USED_TRANSPORT) == 0) else 0
+        avail_mob = 1 if ((not in_battle) and IS_MOBILE[t] != 0 and is_netted[c] == 0 and (flags & defs.CFLAG_USED_MOBILITY) == 0) else 0
+        sel = 1 if (c == src_sel or c == aux_sel) else 0
+
+        _write_tile_feat(
+            board_out[c],
+            t, rot, dmg, int(pending[c]), owner_slot,
+            int(buff_m[c]), int(buff_r[c]), int(buff_i[c]),
+            int(is_netted[c]), avail_tr, avail_mob,
+            int(has_med[c]), int(has_qm[c]), sel,
+        )
+
+    # 2. Hands
+    me_idx = me - 1
+    me_pile_off = defs.PILES_OFF + me_idx * defs.PILE_LEN
+    me_ptr = int(state[defs.PILE_PTR_OFF + me_idx])
+    me_hlen = int(state[defs.HAND_LEN_OFF + me_idx])
+
+    for h in range(defs.HAND_SIZE):
+        if h < me_hlen:
+            my_hand_mask_out[h] = True
+            t = int(state[me_pile_off + me_ptr + h])
+            _write_tile_feat(my_hand_out[h], t, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        else:
+            my_hand_mask_out[h] = False
+            for f in range(TILE_FEAT_DIM):
+                my_hand_out[h, f] = 0.0
+
+    opp_idx = opp - 1
+    opp_pile_off = defs.PILES_OFF + opp_idx * defs.PILE_LEN
+    opp_ptr = int(state[defs.PILE_PTR_OFF + opp_idx])
+    opp_hlen = int(state[defs.HAND_LEN_OFF + opp_idx])
+
+    for h in range(defs.HAND_SIZE):
+        if h < opp_hlen:
+            opp_hand_mask_out[h] = True
+            t = int(state[opp_pile_off + opp_ptr + h])
+            _write_tile_feat(opp_hand_out[h], t, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        else:
+            opp_hand_mask_out[h] = False
+            for f in range(TILE_FEAT_DIM):
+                opp_hand_out[h, f] = 0.0
+
+    # 3. Unordered deck statistics (0=my deck, 1=opp deck)
+    my_deck_left = _fill_deck_stats(state, me, deck_stats_out[0])
+    opp_deck_left = _fill_deck_stats(state, opp, deck_stats_out[1])
+
+    # 4. Global state meta (35 floats)
+    for g in range(GLOBAL_FEAT_DIM):
+        global_out[g] = 0.0
+
+    phase = int(state[defs.META_PHASE])
+    if 0 <= phase < 4:
+        global_out[phase] = 1.0
+
+    stage = int(state[defs.META_STAGE])
+    if 0 <= stage < defs.N_STAGES:
+        global_out[4 + stage] = 1.0
+
+    atok = int(state[defs.META_ACTIVE_TOKEN])
+    if 0 <= atok < defs.N_ATOKS:
+        global_out[16 + atok] = 1.0
+
+    turn_norm = float(state[defs.META_TURN]) / 80.0
+    global_out[24] = turn_norm if turn_norm < 1.5 else 1.5
+    global_out[25] = float(state[defs.META_PLACEMENTS_LEFT]) / float(defs.MAX_PLACEMENTS)
+    global_out[26] = float(state[defs.META_FINAL_LEFT]) / float(defs.FINAL_TURNS)
+    global_out[27] = float(my_deck_left) / float(defs.DECK_LEN)
+    global_out[28] = float(opp_deck_left) / float(defs.DECK_LEN)
+    global_out[29] = 1.0 if my_deck_left == 0 else 0.0
+    global_out[30] = 1.0 if opp_deck_left == 0 else 0.0
+    global_out[31] = _effective_hq_hp(state, me) / HQ_MAX_HP
+    global_out[32] = _effective_hq_hp(state, opp) / HQ_MAX_HP
+    global_out[33] = float(me_hlen - opp_hlen) / float(defs.HAND_SIZE)
+    b_init = int(state[defs.META_BATTLE_INIT])
+    global_out[34] = float(b_init + 1) / float(defs.MAX_INITIATIVE + 1) if b_init >= 0 else 0.0
+
+
+@njit(cache=True, nogil=True)
+def _encode_states_serial(
+    states,
+    board_out,
+    my_hand_out,
+    my_hand_mask_out,
+    opp_hand_out,
+    opp_hand_mask_out,
+    deck_stats_out,
+    global_out,
+):
+    n = states.shape[0]
+    for i in range(n):
+        encode_single_state(
+            states[i],
+            board_out[i],
+            my_hand_out[i],
+            my_hand_mask_out[i],
+            opp_hand_out[i],
+            opp_hand_mask_out[i],
+            deck_stats_out[i],
+            global_out[i],
+        )
+
+
+@njit(cache=True, nogil=True, parallel=True)
+def _encode_states_into(
+    states,
+    board_out,
+    my_hand_out,
+    my_hand_mask_out,
+    opp_hand_out,
+    opp_hand_mask_out,
+    deck_stats_out,
+    global_out,
+):
+    n = states.shape[0]
+    for i in prange(n):
+        encode_single_state(
+            states[i],
+            board_out[i],
+            my_hand_out[i],
+            my_hand_mask_out[i],
+            opp_hand_out[i],
+            opp_hand_mask_out[i],
+            deck_stats_out[i],
+            global_out[i],
+        )
+
+
+def encode_states(states_batch: np.ndarray) -> EncodedBatch:
+    arr = np.asarray(states_batch, dtype=np.int8)
+    if arr.ndim == 1:
+        arr = arr[None, :]
+    n = arr.shape[0]
+
+    board_out = np.empty((n, defs.N_CELLS, TILE_FEAT_DIM), dtype=np.float32)
+    my_hand_out = np.empty((n, defs.HAND_SIZE, TILE_FEAT_DIM), dtype=np.float32)
+    my_hand_mask_out = np.empty((n, defs.HAND_SIZE), dtype=np.bool_)
+    opp_hand_out = np.empty((n, defs.HAND_SIZE, TILE_FEAT_DIM), dtype=np.float32)
+    opp_hand_mask_out = np.empty((n, defs.HAND_SIZE), dtype=np.bool_)
+    deck_stats_out = np.empty((n, 2, N_DECK_TYPES, DECK_STAT_DIM), dtype=np.float32)
+    global_out = np.empty((n, GLOBAL_FEAT_DIM), dtype=np.float32)
+
+    if n < 32:
+        _encode_states_serial(
+            arr, board_out, my_hand_out, my_hand_mask_out,
+            opp_hand_out, opp_hand_mask_out, deck_stats_out, global_out,
+        )
+    else:
+        _encode_states_into(
+            arr, board_out, my_hand_out, my_hand_mask_out,
+            opp_hand_out, opp_hand_mask_out, deck_stats_out, global_out,
+        )
+    return EncodedBatch(
+        board_feats=board_out,
+        my_hand_feats=my_hand_out,
+        my_hand_mask=my_hand_mask_out,
+        opp_hand_feats=opp_hand_out,
+        opp_hand_mask=opp_hand_mask_out,
+        deck_stats=deck_stats_out,
+        global_feats=global_out,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Exact C6 rotational data augmentation (6x data for free)
+# --------------------------------------------------------------------------- #
+@njit(cache=True, nogil=True)
+def rotate_state_c6(state, rot_step: int, out_state):
+    """Rotate `state` clockwise by `rot_step * 60 deg` (`rot_step` in 0..5)."""
+    for i in range(defs.STATE_LEN):
+        out_state[i] = state[i]
+    if rot_step == 0:
+        return
+
+    # 1. Rotate board cells & COL_FLAGS (including QM direction bits 4..6)
+    for c in range(defs.N_CELLS):
+        src_off = defs.BOARD_OFF + c * defs.CELL_BYTES
+        dst_c = int(board.ROT_CELL[rot_step, c])
+        dst_off = defs.BOARD_OFF + dst_c * defs.CELL_BYTES
+        t = int(state[src_off + defs.COL_TYPE])
+        if t == defs.T_NONE:
+            for k in range(defs.CELL_BYTES):
+                out_state[dst_off + k] = 0
+        else:
+            out_state[dst_off + defs.COL_TYPE] = t
+            out_state[dst_off + defs.COL_OWNER] = state[src_off + defs.COL_OWNER]
+            r = int(state[src_off + defs.COL_ROT])
+            out_state[dst_off + defs.COL_ROT] = (r + rot_step) % int(ROT_PERIOD[t])
+            out_state[dst_off + defs.COL_DMG] = state[src_off + defs.COL_DMG]
+            fl = int(state[src_off + defs.COL_FLAGS])
+            qm_raw = (fl & defs.CFLAG_QM_DIR_MASK) >> defs.CFLAG_QM_DIR_SHIFT
+            if qm_raw > 0:
+                new_dir = ((qm_raw - 1) + rot_step) % defs.N_DIRS
+                fl = (fl & ~defs.CFLAG_QM_DIR_MASK) | ((new_dir + 1) << defs.CFLAG_QM_DIR_SHIFT)
+            out_state[dst_off + defs.COL_FLAGS] = fl
+
+        # 2. Rotate PENDING_DMG[19]
+        out_state[defs.PENDING_DMG_OFF + dst_c] = state[defs.PENDING_DMG_OFF + c]
+
+    # 3. Rotate selected cell pointers in META
+    src_c = int(state[defs.META_SRC_CELL])
+    if src_c >= 0:
+        out_state[defs.META_SRC_CELL] = board.ROT_CELL[rot_step, src_c]
+    aux_c = int(state[defs.META_AUX_CELL])
+    if aux_c >= 0:
+        out_state[defs.META_AUX_CELL] = board.ROT_CELL[rot_step, aux_c]
+
+
+@njit(cache=True, nogil=True)
+def _move_rot_period_for_state(state) -> int:
+    stage = int(state[defs.META_STAGE])
+    if stage == defs.STAGE_MOVE_DST:
+        src = int(state[defs.META_SRC_CELL])
+        if src >= 0:
+            t = int(state[defs.BOARD_OFF + src * defs.CELL_BYTES + defs.COL_TYPE])
+            if t != defs.T_NONE:
+                return int(ROT_PERIOD[t])
+    return defs.N_DIRS  # STAGE_QM_CHOICE uses absolute hex direction 0..5
+
+
+@njit(cache=True, nogil=True)
+def rotate_policy_and_mask_c6(state, policy, mask, rot_step: int, out_policy, out_mask):
+    """Transform policy & legal mask consistently with `rotate_state_c6(state, rot_step)`."""
+    if rot_step == 0:
+        for i in range(POLICY_SIZE):
+            out_policy[i] = policy[i]
+            out_mask[i] = mask[i]
+        return
+
+    for i in range(POL_CELL_OFF):
+        out_policy[i] = policy[i]
+        out_mask[i] = mask[i]
+    for i in range(POL_CELL_OFF, POLICY_SIZE):
+        out_policy[i] = 0.0
+        out_mask[i] = False
+
+    # 1. ACT_CELL (7..25)
+    for c in range(defs.N_CELLS):
+        src_idx = POL_CELL_OFF + c
+        if mask[src_idx] or policy[src_idx] != 0.0:
+            dst_idx = POL_CELL_OFF + int(board.ROT_CELL[rot_step, c])
+            out_policy[dst_idx] = policy[src_idx]
+            out_mask[dst_idx] = mask[src_idx]
+
+    # 2. ACT_MOVE (26..139)
+    m_period = _move_rot_period_for_state(state)
+    for c in range(defs.N_CELLS):
+        dst_c = int(board.ROT_CELL[rot_step, c])
+        for r in range(m_period):
+            src_idx = POL_MOVE_OFF + c * defs.N_ROTS + r
+            if mask[src_idx] or policy[src_idx] != 0.0:
+                dst_r = (r + rot_step) % m_period
+                dst_idx = POL_MOVE_OFF + dst_c * defs.N_ROTS + dst_r
+                out_policy[dst_idx] = policy[src_idx]
+                out_mask[dst_idx] = mask[src_idx]
+
+    # 3. ACT_PLACE (140..481)
+    me = int(state[defs.META_PLAYER])
+    me_idx = me - 1
+    pile_off = defs.PILES_OFF + me_idx * defs.PILE_LEN
+    ptr = int(state[defs.PILE_PTR_OFF + me_idx])
+    hand_len = int(state[defs.HAND_LEN_OFF + me_idx])
+
+    for h in range(hand_len):
+        t = int(state[pile_off + ptr + h])
+        period = int(ROT_PERIOD[t])
+        for c in range(defs.N_CELLS):
+            dst_c = int(board.ROT_CELL[rot_step, c])
+            for r in range(period):
+                src_idx = POL_PLACE_OFF + (h * defs.N_CELLS + c) * defs.N_ROTS + r
+                if not mask[src_idx] and policy[src_idx] == 0.0:
+                    continue
+                dst_r = (r + rot_step) % period
+                dst_idx = POL_PLACE_OFF + (h * defs.N_CELLS + dst_c) * defs.N_ROTS + dst_r
+                out_policy[dst_idx] = policy[src_idx]
+                out_mask[dst_idx] = mask[src_idx]
+
+
+@njit(cache=True, nogil=True)
+def rotate_action_idx_c6(state, action_idx: int, rot_step: int) -> int:
+    if rot_step == 0 or action_idx < POL_CELL_OFF:
+        return action_idx
+    if action_idx < POL_MOVE_OFF:
+        c = action_idx - POL_CELL_OFF
+        return POL_CELL_OFF + int(board.ROT_CELL[rot_step, c])
+    if action_idx < POL_PLACE_OFF:
+        rem = action_idx - POL_MOVE_OFF
+        r = rem % defs.N_ROTS
+        c = rem // defs.N_ROTS
+        dst_c = int(board.ROT_CELL[rot_step, c])
+        dst_r = (r + rot_step) % _move_rot_period_for_state(state)
+        return POL_MOVE_OFF + dst_c * defs.N_ROTS + dst_r
+
+    rem = action_idx - POL_PLACE_OFF
+    r = rem % defs.N_ROTS
+    rem //= defs.N_ROTS
+    c = rem % defs.N_CELLS
+    h = rem // defs.N_CELLS
+    me = int(state[defs.META_PLAYER])
+    me_idx = me - 1
+    t = int(state[defs.PILES_OFF + me_idx * defs.PILE_LEN + int(state[defs.PILE_PTR_OFF + me_idx]) + h])
+    dst_c = int(board.ROT_CELL[rot_step, c])
+    dst_r = (r + rot_step) % int(ROT_PERIOD[t])
+    return POL_PLACE_OFF + (h * defs.N_CELLS + dst_c) * defs.N_ROTS + dst_r
+
+
+@njit(cache=True, nogil=True, parallel=True)
+def augment_batch_c6_jit(states, policies, masks, rot_steps, out_states, out_policies, out_masks):
+    n = states.shape[0]
+    for i in prange(n):
+        r = int(rot_steps[i])
+        rotate_state_c6(states[i], r, out_states[i])
+        rotate_policy_and_mask_c6(states[i], policies[i], masks[i], r, out_policies[i], out_masks[i])
+
+
+def augment_batch_c6(
+    states: np.ndarray,
+    policies: np.ndarray,
+    masks: np.ndarray,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    n = states.shape[0]
+    rot_steps = rng.integers(0, defs.N_ROTS, size=n, dtype=np.int8)
+    out_s = np.empty_like(states)
+    out_p = np.empty_like(policies)
+    out_m = np.empty_like(masks)
+    augment_batch_c6_jit(states, policies, masks, rot_steps, out_s, out_p, out_m)
+    return out_s, out_p, out_m

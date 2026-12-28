@@ -8,3 +8,7 @@ venv/
 # Python cache
 __pycache__/
 *.pyc
+
+# Generated datasets and training runs
+data/
+runs/

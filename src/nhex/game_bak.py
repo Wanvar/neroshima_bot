@@ -475,29 +475,30 @@ class HexBoard:
             tile.tileinfo.alive = False
 
     def _create_tiles(self):
-        tiles = [
-            Tile(0, [-1, -1, 2, 4, 1, -1], None),
-            Tile(1, [-1, 0, 4, 6, 3, -1], None),
-            Tile(2, [-1, -1, 5, 7, 4, 0], None),
-            Tile(3, [-1, 1, 6, 8, -1, -1], None),
-            Tile(4, [0, 2, 7, 9, 6, 1], None),
-            Tile(5, [-1, -1, -1, 10, 7, 2], None),
-            Tile(6, [1, 4, 9, 11, 8, 3], None),
-            Tile(7, [2, 5, 10, 12, 9, 4], None),
-            Tile(8, [3, 6, 11, 13, -1, -1], None),
-            Tile(9, [4, 7, 12, 14, 11, 6], None),
-            Tile(10, [5, -1, -1, 15, 12, 7], None),
-            Tile(11, [6, 9, 14, 16, 13, 8], None),
-            Tile(12, [7, 10, 15, 17, 14, 9], None),
-            Tile(13, [8, 11, 16, -1, -1, -1], None),
-            Tile(14, [9, 12, 17, 18, 16, 11], None),
-            Tile(15, [10, -1, -1, -1, 17, 12], None),
-            Tile(16, [11, 14, 18, -1, -1, 13], None),
-            Tile(17, [12, 15, -1, -1, 18, 14], None),
-            Tile(18, [14, 17, -1, -1, -1, 16], None),
-
+        # Układ kolumn: [id, sąsiad_0, sąsiad_1, sąsiad_2, sąsiad_3, sąsiad_4, sąsiad_5, -1]
+        tiles_data = [
+            [-1, -1, 2, 4, 1, -1],
+            [ -1, 0, 4, 6, 3, -1],
+            [-1, -1, 5, 7, 4, 0],
+            [-1, 1, 6, 8, -1, -1],
+            [0, 2, 7, 9, 6, 1],
+            [-1, -1, -1, 10, 7, 2],
+            [ 1, 4, 9, 11, 8, 3],
+            [2, 5, 10, 12, 9, 4],
+            [3, 6, 11, 13, -1, -1],
+            [4, 7, 12, 14, 11, 6],
+            [5, -1, -1, 15, 12, 7],
+            [6, 9, 14, 16, 13, 8],
+            [7, 10, 15, 17, 14, 9],
+            [8, 11, 16, -1, -1, -1],
+            [9, 12, 17, 18, 16, 11],
+            [10, -1, -1, -1, 17, 12],
+            [11, 14, 18, -1, -1, 13],
+            [12, 15, -1, -1, 18, 14],
+            [14, 17, -1, -1, -1, 16],
         ]
-        return tiles
+        return np.array(tiles_data, dtype=np.int8)
+
 
     # --- INICJALIZACJA BIBLIOTEKI SZABLONÓW ---
     # W Pythonie definicję słownika odwołującego się do samej klasy robimy tuż pod jej ciałem

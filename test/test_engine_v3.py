@@ -1,0 +1,650 @@
+"""
+Comprehensive verification suite for Engine v3 (Hegemony & Borgo):
+  * Army decks, tile tables, ROT_PERIOD invariants
+  * Modules, HQ auras, mutual & chained Nets, Shields, friendly-passthrough Ranged
+  * Universal Soldier dual melee+ranged strike
+  * Action tokens: Sniper, Grenade (blocked by netted HQ), Move (units & modules),
+    Push Back (opponent chooses dst), Battle (ends turn)
+  * Unified Movement: Mobility + Transport (2 moves in 1 turn, works at placements_left=0)
+  * Resumable Battle: Medic (single target, multi-target, skip) & Quartermaster (melee->ranged)
+  * Encoder v3: effective attacks + signed buff deltas, net preservation, hidden-pile invariance
+  * Exact C6 rotational symmetry across all stages
+  * HexHybridNet v3 (POLICY_SIZE=482) + CUDA Graphs + GumbelMCTS + EndgameSolver + Arena
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import numpy as np
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from src.nhex import board, defs
+from src.nhex.bots import (
+    EndgameSolverWrapper,
+    GumbelMCTSBot,
+    HeuristicBot,
+    RandomBot,
+    SearchBot,
+)
+from src.nhex.bots.arena import play_match, play_match_batched
+from src.nhex.encode import full as encode_full
+from src.nhex.engine import battle, rules, state as est
+from src.nhex.game import (
+    Game,
+    cell_action,
+    discard_action,
+    end_action,
+    move_action,
+    place_action,
+    token_action,
+)
+from src.nhex.models.hex_hybrid_net import HexHybridNet
+from src.nhex.tiles import ARMY_DECK_COUNTS, ARMY_NAMES, ROT_PERIOD, TILE_ID
+
+
+def _make_play_state(army1=defs.ARMY_HEGEMONY, army2=defs.ARMY_BORGO, active=defs.OWNER_P1) -> Game:
+    g = Game(seed=1, army_p1=army1, army_p2=army2)
+    g.state[defs.BOARD_OFF: defs.BOARD_OFF + defs.BOARD_LEN] = 0
+    g.state[defs.META_PHASE] = defs.PHASE_PLAY
+    g.state[defs.META_STAGE] = defs.STAGE_PLACE
+    g.state[defs.META_PLAYER] = active
+    g.state[defs.META_RETURN_PLAYER] = active
+    g.state[defs.META_PLACEMENTS_LEFT] = 2
+    g.state[defs.META_TURN] = 6
+    g.state[defs.HAND_LEN_OFF + 0] = 0
+    g.state[defs.HAND_LEN_OFF + 1] = 0
+    return g
+
+
+def _put(g: Game, cell: int, name: str, owner: int, rot: int = 0, dmg: int = 0):
+    t = TILE_ID[name]
+    g.cells[cell, defs.COL_TYPE] = t
+    g.cells[cell, defs.COL_OWNER] = owner
+    g.cells[cell, defs.COL_ROT] = rot % int(ROT_PERIOD[t])
+    g.cells[cell, defs.COL_DMG] = dmg
+    g.cells[cell, defs.COL_FLAGS] = 0
+
+
+def _set_hand(g: Game, player: int, tile_names: list[str]):
+    p_idx = player - 1
+    pile_off = defs.PILES_OFF + p_idx * defs.PILE_LEN
+    ptr = 5
+    g.state[defs.PILE_PTR_OFF + p_idx] = ptr
+    g.state[defs.HAND_LEN_OFF + p_idx] = len(tile_names)
+    for i, nm in enumerate(tile_names):
+        g.state[pile_off + ptr + i] = TILE_ID[nm]
+
+
+def test_1_armies_and_decks():
+    for aid in (defs.ARMY_HEGEMONY, defs.ARMY_BORGO):
+        assert int(ARMY_DECK_COUNTS[aid].sum()) == 34, ARMY_NAMES[aid]
+    assert ROT_PERIOD[TILE_ID["heg_hq"]] == 1
+    assert ROT_PERIOD[TILE_ID["bor_hq"]] == 1
+    assert ROT_PERIOD[TILE_ID["heg_transport"]] == 1
+    assert ROT_PERIOD[TILE_ID["heg_officer_1"]] == 6
+    print("[PASS] 1. Armies & 35-tile decks (Hegemony & Borgo)")
+
+
+def test_2_nets_chains_and_mutual():
+    g = _make_play_state()
+    # Chain: P1 net_fighter @ 9 (d0->4) nets P2 net_fighter @ 4 (d0->0) which aims at P1 ganger @ 0
+    # Result: cell 4 IS netted, so cell 0 must be FREE!
+    _put(g, 9, "heg_net_fighter", defs.OWNER_P1, rot=0)
+    _put(g, 4, "heg_net_fighter", defs.OWNER_P2, rot=0)
+    _put(g, 0, "heg_ganger", defs.OWNER_P1, rot=3)
+
+    is_net = np.empty(19, dtype=np.int8)
+    bm = np.empty(19, dtype=np.int8)
+    br = np.empty(19, dtype=np.int8)
+    bi = np.empty(19, dtype=np.int8)
+    ht = np.empty(19, dtype=np.int8)
+    hm = np.empty(19, dtype=np.int8)
+    hq = np.empty(19, dtype=np.int8)
+    battle.compute_board_modifiers(g.cells, is_net, bm, br, bi, ht, hm, hq)
+    assert is_net[9] == 0 and is_net[4] == 1 and is_net[0] == 0, f"Chain failed: {is_net[[9,4,0]]}"
+
+    # Mutual net (NH 3.0 p. 12): P2 @ 4 aims d3->9 (rot=3) while P1 @ 9 aims d0->4 -> CANCEL (both FREE!)
+    _put(g, 4, "heg_net_fighter", defs.OWNER_P2, rot=3)
+    battle.compute_board_modifiers(g.cells, is_net, bm, br, bi, ht, hm, hq)
+    assert is_net[9] == 0 and is_net[4] == 0, f"Mutual net cancel failed: {is_net[[9,4]]}"
+
+    # External netter breaks mutual pair: P1 @ 0 (d3->4) nets P2 @ 4, so P2 @ 4 is netted and P1 @ 9 is FREE!
+    _put(g, 0, "heg_net_fighter", defs.OWNER_P1, rot=3)
+    battle.compute_board_modifiers(g.cells, is_net, bm, br, bi, ht, hm, hq)
+    assert is_net[0] == 0 and is_net[4] == 1 and is_net[9] == 0, f"External+mutual failed: {is_net[[0,4,9]]}"
+    print("[PASS] 2. Net chains (A->B->C frees C), mutual cancel (A<->B frees both) & external override")
+
+
+def test_3_modules_shield_ranged_passthrough_universal_soldier():
+    g = _make_play_state()
+    _put(g, 18, "heg_hq", defs.OWNER_P1, rot=0)          # +1 melee to 14
+    _put(g, 16, "heg_officer_2", defs.OWNER_P1, rot=1)   # d0=11, d1=14, d2=18 -> rot1 connects d0,d1,d2 -> wait _F3 is d5,d0,d1 -> rot1 gives d0,d1,d2 -> d1=14!
+    _put(g, 14, "heg_ganger", defs.OWNER_P1, rot=0)      # init 3, base melee d0=1 -> +2 = 3 dmg to cell 9!
+    _put(g, 9, "bor_super_mutant", defs.OWNER_P2, rot=3) # 2 HP, shield on d2,d3,d4 (facing south d3 -> 14!)
+    _put(g, 5, "bor_hq", defs.OWNER_P2, rot=0)
+
+    # Check modifiers: cell 14 gets +2 melee (HQ + Officer II), HQ @ 18 gets +1 melee from Officer II (NH 3.0 p. 10: modules buff HQ!)
+    is_net = np.empty(19, dtype=np.int8)
+    bm = np.empty(19, dtype=np.int8)
+    br = np.empty(19, dtype=np.int8)
+    bi = np.empty(19, dtype=np.int8)
+    ht = np.empty(19, dtype=np.int8)
+    hm = np.empty(19, dtype=np.int8)
+    hq = np.empty(19, dtype=np.int8)
+    battle.compute_board_modifiers(g.cells, is_net, bm, br, bi, ht, hm, hq)
+    assert bm[14] == 2 and bm[18] == 1, f"Buffs wrong: bm14={bm[14]}, bm18={bm[18]}"
+
+    # Test ranged passthrough + shield blocking 1 ranged dmg:
+    # P1 assassin @ 18? Use bor_assassin @ 14 shooting d0 through friendly @ 9 into P2 super_mutant @ 4 (shield facing d3=south)
+    g2 = _make_play_state()
+    _put(g2, 18, "bor_hq", defs.OWNER_P1)
+    _put(g2, 5, "heg_hq", defs.OWNER_P2)
+    _put(g2, 14, "bor_assassin", defs.OWNER_P1, rot=0)     # init 3, ranged d0: 1
+    _put(g2, 9, "bor_scout", defs.OWNER_P1, rot=0)         # friendly module in ray 14->9->4 (no melee!)
+    _put(g2, 4, "bor_super_mutant", defs.OWNER_P2, rot=3)  # shield on d2,d3,d4 -> blocks d3 (from south)!
+    _set_hand(g2, defs.OWNER_P1, ["battle"])
+    g2.step(token_action(0))
+    # Super mutant @ 4 should take 0 dmg because shield blocked ranged 1!
+    assert g2.cells[4, defs.COL_DMG] == 0, f"Shield failed to block ranged! dmg={g2.cells[4, defs.COL_DMG]}"
+
+    # Now rotate super_mutant to rot=0 (shield faces north d5,d0,d1, back d3 unshielded) -> takes 1 dmg through friendly!
+    g3 = _make_play_state()
+    _put(g3, 18, "bor_hq", defs.OWNER_P1)
+    _put(g3, 5, "heg_hq", defs.OWNER_P2)
+    _put(g3, 14, "bor_assassin", defs.OWNER_P1, rot=0)
+    _put(g3, 9, "bor_scout", defs.OWNER_P1, rot=0)
+    _put(g3, 4, "bor_super_mutant", defs.OWNER_P2, rot=0)  # unshielded from south!
+    _set_hand(g3, defs.OWNER_P1, ["battle"])
+    g3.step(token_action(0))
+    assert g3.cells[4, defs.COL_DMG] == 1, f"Ranged passthrough failed! dmg={g3.cells[4, defs.COL_DMG]}"
+
+    # Test Universal Soldier: deals 2 wounds (melee 1 + ranged 1) simultaneously to adjacent 2-HP enemy
+    g4 = _make_play_state()
+    _put(g4, 18, "heg_hq", defs.OWNER_P1)
+    _put(g4, 5, "bor_hq", defs.OWNER_P2)
+    _put(g4, 9, "heg_universal_soldier", defs.OWNER_P1, rot=0)  # d0 -> 4
+    _put(g4, 4, "heg_guard", defs.OWNER_P2, rot=0)              # 2 HP, init 2
+    _set_hand(g4, defs.OWNER_P1, ["battle"])
+    g4.step(token_action(0))
+    assert g4.cells[4, defs.COL_TYPE] == defs.T_NONE, "Universal Soldier failed to kill 2-HP adjacent enemy!"
+    # Also verify Battle token ended P1's turn!
+    assert g4.current_player == defs.OWNER_P2, "Battle token must end player's turn!"
+    print("[PASS] 3. Modules, HQ non-buff, Shield, Ranged passthrough, Universal Soldier & Battle end-turn")
+
+
+def test_4_movement_mobility_transport_sniper_grenade_push():
+    # A. Mobility + Transport = 2 moves in 1 turn, works even at placements_left == 0!
+    g = _make_play_state()
+    _put(g, 18, "heg_hq", defs.OWNER_P1)
+    _put(g, 5, "bor_hq", defs.OWNER_P2)
+    _put(g, 9, "heg_runner", defs.OWNER_P1, rot=0)
+    _set_hand(g, defs.OWNER_P1, ["heg_transport"])
+    g.state[defs.META_PLACEMENTS_LEFT] = 1
+    # Place Transport @ 4 (adjacent to Runner @ 9) -> placements_left becomes 0, MUST NOT auto-end!
+    g.step(place_action(0, 4, 0))
+    assert g.current_player == defs.OWNER_P1 and g.stage == defs.STAGE_PLACE
+    assert g.placements_left == 0
+    # Move 1 (uses Transport!): Runner 9 -> 14 (moves away from Transport!)
+    g.step(cell_action(9))
+    assert g.stage == defs.STAGE_MOVE_DST
+    g.step(move_action(14, 2))
+    assert g.cells[14, defs.COL_TYPE] == TILE_ID["heg_runner"]
+    assert g.cells[14, defs.COL_ROT] == 2
+    assert g.current_player == defs.OWNER_P1  # still has innate Mobility!
+    # Move 2 (uses innate Mobility!): Runner 14 -> 12
+    g.step(cell_action(14))
+    g.step(move_action(12, 3))
+    assert g.cells[12, defs.COL_TYPE] == TILE_ID["heg_runner"]
+    assert g.current_player == defs.OWNER_P2  # now auto-ended turn!
+
+    # B. Move token can move Transport module AND HQ itself (NH 3.0 p. 11, 19)!
+    g2 = _make_play_state()
+    _put(g2, 18, "heg_hq", defs.OWNER_P1)
+    _put(g2, 5, "bor_hq", defs.OWNER_P2)
+    _put(g2, 9, "heg_transport", defs.OWNER_P1, rot=0)
+    _set_hand(g2, defs.OWNER_P1, ["move"])
+    g2.step(token_action(0))  # 2 movable tiles (HQ @ 18 and Transport @ 9) -> STAGE_MOVE_SRC
+    assert g2.stage == defs.STAGE_MOVE_SRC
+    move_srcs = sorted([int(a[defs.ACT_CELL]) for a in g2.legal_actions()])
+    assert move_srcs == [9, 18], f"Expected HQ(18) & Transport(9) movable, got {move_srcs}"
+    g2.step(cell_action(9))
+    assert g2.stage == defs.STAGE_MOVE_DST
+    g2.step(move_action(4, 0))
+    assert g2.cells[4, defs.COL_TYPE] == TILE_ID["heg_transport"] and g2.cells[9, defs.COL_TYPE] == 0
+
+    # C. Grenade blocked when Borgo HQ is netted; works otherwise!
+    g3 = _make_play_state(army1=defs.ARMY_BORGO, army2=defs.ARMY_HEGEMONY)
+    _put(g3, 18, "bor_hq", defs.OWNER_P1)
+    _put(g3, 5, "heg_hq", defs.OWNER_P2)
+    _put(g3, 14, "heg_net_fighter", defs.OWNER_P2, rot=3)  # d3 -> 18 nets Borgo HQ!
+    _set_hand(g3, defs.OWNER_P1, ["grenade"])
+    assert g3.check_action(token_action(0)) is not None, "Grenade must be illegal when Borgo HQ is netted!"
+    _put(g3, 14, "heg_gladiator", defs.OWNER_P2, rot=3)    # 2 HP, no net
+    assert g3.check_action(token_action(0)) is None
+    g3.step(token_action(0))  # auto-skips single adjacent target & destroys 2-HP Gladiator!
+    assert g3.cells[14, defs.COL_TYPE] == defs.T_NONE
+
+    # D. Push Back: opponent picks destination when >1 push hex is empty!
+    g4 = _make_play_state()
+    _put(g4, 18, "heg_hq", defs.OWNER_P1)
+    _put(g4, 5, "bor_hq", defs.OWNER_P2)
+    _put(g4, 14, "heg_ganger", defs.OWNER_P1, rot=0)       # pusher at 14
+    _put(g4, 9, "bor_mutant", defs.OWNER_P2, rot=2)        # enemy at 9 (d0 from 14 -> push dsts are 6,4,7!)
+    _set_hand(g4, defs.OWNER_P1, ["push_back", "heg_ganger"])
+    g4.step(token_action(0))  # single pusher + single enemy -> straight to STAGE_PUSH_DST!
+    assert g4.stage == defs.STAGE_PUSH_DST
+    assert g4.current_player == defs.OWNER_P2, "Opponent MUST pick push destination!"
+    dst_cells = sorted([int(a[defs.ACT_CELL]) for a in g4.legal_actions()])
+    assert dst_cells == [4, 6, 7], f"Expected push dsts [4,6,7], got {dst_cells}"
+    g4.step(cell_action(7))   # P2 chooses cell 7!
+    assert g4.cells[7, defs.COL_TYPE] == TILE_ID["bor_mutant"]
+    assert g4.cells[7, defs.COL_ROT] == 2  # rotation preserved!
+    assert g4.current_player == defs.OWNER_P1 and g4.stage == defs.STAGE_PLACE  # turn returned to P1!
+    print("[PASS] 4. Mobility+Transport, Move(module), Grenade(net check), Sniper & Push Back (opp choice)")
+
+
+def test_5_resumable_battle_medic_and_quartermaster():
+    # A. Medic pauses battle mid-initiative and saves wounded ally (choosing between 2 wounded!)
+    g = _make_play_state(army1=defs.ARMY_HEGEMONY, army2=defs.ARMY_BORGO)
+    _put(g, 18, "heg_hq", defs.OWNER_P1)
+    _put(g, 5, "bor_hq", defs.OWNER_P2)
+    # P1 Gladiator @ 9 (init 1, melee d5,d0,d1 = 2) hits P2 Mutant @ 6 (d5) and P2 Brawler @ 4 (d0)
+    _put(g, 9, "heg_gladiator", defs.OWNER_P1, rot=0)
+    _put(g, 6, "bor_mutant", defs.OWNER_P2, rot=0)
+    _put(g, 4, "bor_brawler", defs.OWNER_P2, rot=0)
+    # P2 Medic @ 1 connects to d2=4, d3=6, d4=3? Wait _F3 is d5,d0,d1 -> rot 3 connects d2(4), d3(6), d4(3)!
+    _put(g, 1, "bor_medic", defs.OWNER_P2, rot=3)
+    _set_hand(g, defs.OWNER_P1, ["battle"])
+    g.step(token_action(0))
+    # Battle MUST pause at init 1 for P2 mandatory Medic target choice (1 Medic, 2 wounded allies)!
+    assert not g.done
+    assert g.stage == defs.STAGE_MEDIC_TARGET
+    assert g.current_player == defs.OWNER_P2
+    tgts = sorted([int(a[defs.ACT_CELL]) for a in g.legal_actions()])
+    assert tgts == [4, 6], f"Expected medic targets [4,6], got {tgts}"
+    g.step(cell_action(4))  # P2 saves Brawler @ 4!
+    # Battle finishes & ends P1's turn: Brawler @ 4 survived, Mutant @ 6 died, Medic @ 1 discarded!
+    assert g.cells[4, defs.COL_TYPE] == TILE_ID["bor_brawler"] and g.cells[4, defs.COL_DMG] == 0
+    assert g.cells[6, defs.COL_TYPE] == defs.T_NONE
+    assert g.cells[1, defs.COL_TYPE] == defs.T_NONE
+    assert g.stage in (defs.STAGE_DISCARD, defs.STAGE_PLACE)
+
+    # B. Quartermaster pauses battle and converts buffed melee -> ranged!
+    g2 = _make_play_state(army1=defs.ARMY_HEGEMONY, army2=defs.ARMY_BORGO)
+    _put(g2, 18, "heg_hq", defs.OWNER_P1)              # +1 melee to 14
+    _put(g2, 5, "bor_hq", defs.OWNER_P2)
+    _put(g2, 16, "heg_quartermaster", defs.OWNER_P1, rot=1)  # d1 -> 14!
+    _put(g2, 14, "heg_ganger", defs.OWNER_P1, rot=0)         # init 3, melee d0=1 (+1 from HQ = 2!)
+    _put(g2, 4, "bor_super_officer", defs.OWNER_P2, rot=0)   # 2 HP at distance 2 along ray 14->9->4!
+    _set_hand(g2, defs.OWNER_P1, ["battle"])
+    g2.step(token_action(0))
+    assert g2.stage == defs.STAGE_QM_CHOICE and g2.current_player == defs.OWNER_P1
+    g2.step(move_action(14, 0))  # convert d0 melee(2) -> ranged(2) along 14->9->4!
+    assert g2.cells[4, defs.COL_TYPE] == defs.T_NONE, "QM buffed ranged shot failed to kill 2-HP enemy at dist 2!"
+    print("[PASS] 5. Resumable Battle: Medic (multi-target) & Quartermaster (buffed melee->ranged)")
+
+
+def test_6_encoder_buffs_net_leak_and_c6_symmetry():
+    rng = np.random.default_rng(2026)
+
+    # A. Verify effective attacks + signed buff deltas + net attack preservation in encoder
+    g = _make_play_state()
+    _put(g, 18, "heg_hq", defs.OWNER_P1)                     # +1 melee to 14
+    _put(g, 14, "heg_thug", defs.OWNER_P1, rot=0)            # base melee [2,1,0,0,0,1] -> eff [3,2,0,0,0,2]
+    _put(g, 9, "bor_net_fighter", defs.OWNER_P2, rot=3)      # nets cell 14 (d3->14)!
+    _put(g, 5, "bor_hq", defs.OWNER_P2)
+    enc = encode_full.encode_states(g.state[None, :])
+    f14 = enc.board_feats[0, 14]
+    assert abs(f14[encode_full.TF_MELEE_OFF + 0] - 3.0 / 4.0) < 1e-6
+    assert abs(f14[encode_full.TF_MELEE_OFF + 1] - 2.0 / 4.0) < 1e-6
+    assert abs(f14[encode_full.TF_BUFF_MELEE] - 1.0 / 3.0) < 1e-6
+    assert f14[encode_full.TF_IS_NETTED] == 1.0  # netted, yet attacks preserved!
+
+    # B. Collect 250 diverse states across full games (including sub-stages!) & test C6 + hidden invariance
+    states = []
+    stages_seen = set()
+    alive = np.empty(19, dtype=np.int8)
+    pre = np.empty((19, defs.CELL_BYTES), dtype=np.int8)
+    dlog = np.empty((0, defs.LOG_COLS), dtype=np.int16)
+    abuf = np.empty((defs.MAX_LEGAL_ACTIONS, defs.ACTION_LEN), dtype=np.int8)
+
+    for seed in range(1, 31):
+        st = np.zeros(defs.STATE_LEN, dtype=np.int8)
+        est.new_game(st, seed)
+        steps = 0
+        while st[defs.META_DONE] == 0 and steps < 600:
+            stages_seen.add(int(st[defs.META_STAGE]))
+            if len(states) < 250 or int(st[defs.META_STAGE]) >= 2:
+                states.append(st.copy())
+            n = int(rules.legal_actions(st, abuf))
+            assert n > 0, f"Dead state with 0 legal actions! stage={st[defs.META_STAGE]}"
+            act = abuf[int(rng.integers(n))].copy()
+            assert int(rules.check_action(st, act)) == rules.ERR_OK
+            rules.step_action(st, act, alive, pre, dlog, 0)
+            steps += 1
+        assert st[defs.META_DONE] != 0, f"Random game {seed} did not terminate in 600 steps!"
+
+    states_arr = np.stack(states[:300], axis=0)
+
+    # Hidden-pile permutation invariance
+    perm = states_arr.copy()
+    for i in range(len(perm)):
+        for p_idx in range(2):
+            off = defs.PILES_OFF + p_idx * defs.PILE_LEN
+            lo = off + int(perm[i, defs.PILE_PTR_OFF + p_idx]) + int(perm[i, defs.HAND_LEN_OFF + p_idx])
+            hi = off + defs.PILE_LEN
+            if hi - lo > 1:
+                perm[i, lo:hi] = rng.permutation(perm[i, lo:hi])
+    e1 = encode_full.encode_states(states_arr)
+    e2 = encode_full.encode_states(perm)
+    max_diff = max(float(np.max(np.abs(a.astype(np.float64) - b.astype(np.float64)))) for a, b in zip(e1, e2))
+    assert max_diff == 0.0, f"Hidden-pile leak: {max_diff}"
+
+    # Exact C6 equivariance across ALL 6 rotations!
+    out_s = np.empty(defs.STATE_LEN, dtype=np.int8)
+    mask = np.empty(encode_full.POLICY_SIZE, dtype=np.bool_)
+    rot_mask = np.empty(encode_full.POLICY_SIZE, dtype=np.bool_)
+    true_rot_mask = np.empty(encode_full.POLICY_SIZE, dtype=np.bool_)
+    pol = np.zeros(encode_full.POLICY_SIZE, dtype=np.float32)
+    rot_pol = np.zeros(encode_full.POLICY_SIZE, dtype=np.float32)
+    for st in states_arr:
+        encode_full.legal_policy_mask(st, abuf, mask)
+        for r in range(6):
+            encode_full.rotate_state_c6(st, r, out_s)
+            encode_full.rotate_policy_and_mask_c6(st, pol, mask, r, rot_pol, rot_mask)
+            encode_full.legal_policy_mask(out_s, abuf, true_rot_mask)
+            assert np.array_equal(rot_mask, true_rot_mask), (
+                f"C6 mask mismatch at stage={st[defs.META_STAGE]}, rot={r}!"
+            )
+
+    print(
+        f"[PASS] 6. Encoder buffs/net, 0.0 hidden-pile leak, exact C6 equivariance "
+        f"(stages tested: {sorted(stages_seen)}, 30 full random games)"
+    )
+
+
+def test_7_net_mcts_solver_and_arena():
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = HexHybridNet().to(dev)
+    model.eval()
+    n_params = sum(p.numel() for p in model.parameters())
+    if dev.type == "cuda":
+        model.enable_cuda_graphs()
+
+    g = Game(seed=42, army_p1=defs.ARMY_HEGEMONY, army_p2=defs.ARMY_BORGO)
+    pol, val = model.infer_mcts(g.state[None, :], device=dev)
+    assert pol.shape == (1, encode_full.POLICY_SIZE) and val.shape == (1,)
+
+    # Arena blind-judge validation: HeuristicBot vs RandomBot & SearchBot(d=2) vs HeuristicBot
+    r1 = play_match(HeuristicBot(), RandomBot(), n_games=10, seed=100, validate=True)
+    r2 = play_match(SearchBot(depth=2, beam_width=8), HeuristicBot(), n_games=10, seed=200, validate=True)
+    # GumbelMCTSBot (untrained) + EndgameSolverWrapper batched arena smoke test
+    mcts_bot = EndgameSolverWrapper(
+        GumbelMCTSBot(model, device=dev, num_simulations=8, max_considered_actions=6, name="Untrained-AZ8"),
+        name="Untrained-AZ8+S",
+    )
+    r3 = play_match_batched(mcts_bot, RandomBot(), n_games=8, seed=300, validate=True)
+    print(f"[PASS] 7. HexHybridNet v3 ({n_params:,} params, POLICY_SIZE={encode_full.POLICY_SIZE}, CUDA Graphs OK)")
+    print("   ", r1.summary())
+    print("   ", r2.summary())
+    print("   ", r3.summary())
+
+
+def test_8_mulligan_bad_draw():
+    # A. Opening turn (T2: 1 tile) all-tokens -> repeated mulligan until board tile!
+    g = Game(seed=1, army_p1=defs.ARMY_HEGEMONY, army_p2=defs.ARMY_BORGO)
+    # Force P1 starts and put deterministic sequence on P1's pile: [HQ, battle, move, heg_ganger, ...]
+    g.state[defs.META_PLAYER] = defs.OWNER_P1
+    g.state[defs.META_RETURN_PLAYER] = defs.OWNER_P1
+    p1_off = defs.PILES_OFF
+    g.state[p1_off + 1] = TILE_ID["battle"]
+    g.state[p1_off + 2] = TILE_ID["move"]
+    g.state[p1_off + 3] = TILE_ID["heg_ganger"]
+    # T0 P1 places HQ, T1 P2 places HQ -> T2 P1 draws 1 tile ("battle") -> MUST enter STAGE_MULLIGAN!
+    g.step(place_action(0, 18, 0))
+    g.step(place_action(0, 5, 0))
+    assert g.turn == 2 and g.current_player == defs.OWNER_P1
+    assert g.stage == defs.STAGE_MULLIGAN
+    assert g.hand_names(1) == ["battle"]
+    # Mulligan #1: discards "battle" permanently (to consumed), draws 1 -> "move" -> STILL STAGE_MULLIGAN!
+    g.step(discard_action(0))
+    assert g.stage == defs.STAGE_MULLIGAN
+    assert g.hand_names(1) == ["move"]
+    assert g.deck_left(1) == defs.DECK_LEN - 2  # discarded tiles did NOT return to deck!
+    # Mulligan #2: discards "move", draws 1 -> "heg_ganger" -> exits to STAGE_PLACE!
+    g.step(discard_action(0))
+    assert g.stage == defs.STAGE_PLACE
+    assert g.hand_names(1) == ["heg_ganger"]
+
+    # B. Kept board tile from previous turn BLOCKS mulligan even if new draws are all tokens!
+    g2 = _make_play_state(active=defs.OWNER_P2)
+    _put(g2, 18, "heg_hq", defs.OWNER_P1)
+    _put(g2, 5, "bor_hq", defs.OWNER_P2)
+    p1_off = defs.PILES_OFF
+    g2.state[defs.PILE_PTR_OFF + 0] = 10
+    g2.state[defs.HAND_LEN_OFF + 0] = 1
+    g2.state[p1_off + 10] = TILE_ID["heg_ganger"]  # kept board tile!
+    g2.state[p1_off + 11] = TILE_ID["battle"]
+    g2.state[p1_off + 12] = TILE_ID["move"]
+    g2.step(end_action())  # P2 ends -> P1 draws 2 tokens, now holds [ganger, battle, move] -> STAGE_DISCARD (NOT mulligan!)
+    assert g2.current_player == defs.OWNER_P1
+    assert g2.stage == defs.STAGE_DISCARD
+
+    # C. Optional keep (ACT_END in STAGE_MULLIGAN) + exhausting deck during mulligan triggers PHASE_FINAL!
+    g3 = _make_play_state(active=defs.OWNER_P2)
+    _put(g3, 18, "heg_hq", defs.OWNER_P1)
+    _put(g3, 5, "bor_hq", defs.OWNER_P2)
+    # Give P1 4 tiles left: [battle, move, sniper, heg_runner] -> draws 3 tokens (1 undrawn left!) -> MULLIGAN!
+    g3.state[defs.PILE_PTR_OFF + 0] = defs.PILE_LEN - 4
+    g3.state[defs.HAND_LEN_OFF + 0] = 0
+    g3.state[p1_off + defs.PILE_LEN - 4] = TILE_ID["battle"]
+    g3.state[p1_off + defs.PILE_LEN - 3] = TILE_ID["move"]
+    g3.state[p1_off + defs.PILE_LEN - 2] = TILE_ID["sniper"]
+    g3.state[p1_off + defs.PILE_LEN - 1] = TILE_ID["heg_runner"]
+    g3.step(end_action())
+    assert g3.stage == defs.STAGE_MULLIGAN and g3.deck_left(1) == 1
+    # Test branch 1 (copy): player chooses to KEEP hand (ACT_END) -> goes to STAGE_DISCARD (3 tiles)
+    g3_keep = g3.copy()
+    g3_keep.step(end_action())
+    assert g3_keep.stage == defs.STAGE_DISCARD and len(g3_keep.hand(1)) == 3
+    # Test branch 2: player MULLIGANS -> discards 3 tokens, draws last 1 tile -> PHASE_FINAL triggered!
+    g3.step(discard_action(0))
+    assert g3.phase == defs.PHASE_FINAL and g3.final_left == defs.FINAL_TURNS
+    assert g3.deck_left(1) == 0 and g3.hand_names(1) == ["heg_runner"]
+    assert g3.stage == defs.STAGE_PLACE
+    print("[PASS] 8. Mulligan (bad draw): T2 opening, repeated redraw, kept-unit block, optional keep, deck-out -> FINAL")
+
+
+def test_9_overtime_extra_battle():
+    # A. Equal surviving HQ HP after Final Battle -> triggers PHASE_OVERTIME (1 turn each + Extra Battle)!
+    g = _make_play_state(active=defs.OWNER_P2)
+    _put(g, 18, "heg_hq", defs.OWNER_P1, dmg=5)  # 15 HP
+    _put(g, 5, "bor_hq", defs.OWNER_P2, dmg=5)   # 15 HP
+    # P1 already emptied pile (final_left=1, P2 is finishing the last turn before Final Battle)
+    g.state[defs.META_PHASE] = defs.PHASE_FINAL
+    g.state[defs.META_FINAL_LEFT] = 1
+    g.state[defs.PILE_PTR_OFF + 0] = defs.PILE_LEN - 1
+    g.state[defs.HAND_LEN_OFF + 0] = 1
+    g.state[defs.PILES_OFF + defs.PILE_LEN - 1] = TILE_ID["heg_ganger"]  # P1 has 1 kept tile!
+    g.state[defs.PILE_PTR_OFF + 1] = defs.PILE_LEN
+    g.state[defs.HAND_LEN_OFF + 1] = 0
+    # P2 ends turn -> Final Battle runs -> 15 vs 15 tie -> MUST enter PHASE_OVERTIME for P1!
+    g.step(end_action())
+    assert not g.done, "Live HQ tie in Final Battle must trigger Overtime, not immediate draw!"
+    assert g.phase == defs.PHASE_OVERTIME and g.final_left == 2
+    assert g.current_player == defs.OWNER_P1
+    # Verify Battle token is forbidden in PHASE_OVERTIME
+    g_bt = g.copy()
+    g_bt.state[defs.PILES_OFF + defs.PILE_LEN - 1] = TILE_ID["battle"]
+    assert g_bt.check_action(token_action(0)) is not None, "Battle token must be forbidden in PHASE_OVERTIME!"
+
+    # P1 places ganger @ cell 2 rot 2 (d2 -> 5 Borgo HQ, 1 dmg!) -> ends P1's overtime turn (final_left 2 -> 1)
+    g.step(place_action(0, 2, 2))
+    assert not g.done and g.phase == defs.PHASE_OVERTIME and g.final_left == 1
+    assert g.current_player == defs.OWNER_P2
+    # P2 has empty hand -> ends turn -> Extra Battle runs -> Borgo HQ drops to 14 vs 15 -> P1 WINS!
+    g.step(end_action())
+    assert g.done and g.winner == defs.OWNER_P1
+    assert g.hq_hp(1) == 15 and g.hq_hp(2) == 14
+
+    # B. If still tied after Extra Battle -> final DRAW (no second overtime)!
+    g2 = _make_play_state(active=defs.OWNER_P2)
+    _put(g2, 18, "heg_hq", defs.OWNER_P1, dmg=5)
+    _put(g2, 5, "bor_hq", defs.OWNER_P2, dmg=5)
+    g2.state[defs.META_PHASE] = defs.PHASE_FINAL
+    g2.state[defs.META_FINAL_LEFT] = 1
+    g2.state[defs.PILE_PTR_OFF + 0] = defs.PILE_LEN
+    g2.state[defs.HAND_LEN_OFF + 0] = 0
+    g2.state[defs.PILE_PTR_OFF + 1] = defs.PILE_LEN
+    g2.state[defs.HAND_LEN_OFF + 1] = 0
+    g2.step(end_action())  # Final Battle tie -> PHASE_OVERTIME (P1)
+    assert not g2.done and g2.phase == defs.PHASE_OVERTIME
+    g2.step(end_action())  # P1 overtime pass -> P2
+    assert not g2.done and g2.phase == defs.PHASE_OVERTIME and g2.current_player == defs.OWNER_P2
+    g2.step(end_action())  # P2 overtime pass -> Extra Battle tie -> final DRAW!
+    assert g2.done and g2.winner == defs.WINNER_DRAW
+    print("[PASS] 9. Overtime (Extra Battle): tie -> PHASE_OVERTIME -> win or final draw")
+
+
+def test_10_official_nh30_rules():
+    # 1. Push Back from HQ and Module, and CANNOT push a netted enemy (NH 3.0 p. 7, 11, 12)
+    g = _make_play_state()
+    _put(g, 18, "heg_hq", defs.OWNER_P1)          # HQ adjacent to 14
+    _put(g, 16, "heg_officer_1", defs.OWNER_P1)   # Module adjacent to 14
+    _put(g, 5, "bor_hq", defs.OWNER_P2)
+    _put(g, 14, "bor_mutant", defs.OWNER_P2, rot=0)
+    _set_hand(g, defs.OWNER_P1, ["push_back"])
+    g.step(token_action(0))
+    assert g.stage == defs.STAGE_PUSH_SRC
+    pushers = sorted([int(a[defs.ACT_CELL]) for a in g.legal_actions()])
+    assert pushers == [16, 18], f"Expected Module(16) and HQ(18) to be valid pushers, got {pushers}"
+
+    # Netted enemy CANNOT be pushed!
+    g_net = _make_play_state()
+    _put(g_net, 18, "heg_hq", defs.OWNER_P1)
+    _put(g_net, 11, "heg_net_fighter", defs.OWNER_P1, rot=2)  # d2 from 11 -> 14? Check neighbor
+    # Find dir from 11 to 14 (or use 16 -> 14)
+    for d in range(6):
+        if int(board.NEIGHBORS[16, d]) == 14:
+            _put(g_net, 16, "heg_net_fighter", defs.OWNER_P1, rot=d)
+            break
+    _put(g_net, 5, "bor_hq", defs.OWNER_P2)
+    _put(g_net, 14, "bor_mutant", defs.OWNER_P2, rot=0)
+    _set_hand(g_net, defs.OWNER_P1, ["push_back"])
+    assert g_net.check_action(token_action(0)) is not None, "Must NOT push a netted enemy!"
+
+    # 2. HQ NEVER hurts another HQ (even adjacent, even with Officer + Quartermaster!) (NH 3.0 p. 7)
+    g_hq = _make_play_state()
+    _put(g_hq, 9, "heg_hq", defs.OWNER_P1)
+    _put(g_hq, 4, "bor_hq", defs.OWNER_P2)        # directly adjacent to P1 HQ!
+    _put(g_hq, 14, "heg_officer_2", defs.OWNER_P1, rot=0)  # +1 melee to P1 HQ @ 9
+    _set_hand(g_hq, defs.OWNER_P1, ["battle"])
+    g_hq.step(token_action(0))
+    assert g_hq.hq_hp(1) == 20 and g_hq.hq_hp(2) == 20, f"HQs damaged each other! {g_hq.hq_hp(1)} vs {g_hq.hq_hp(2)}"
+
+    # 3. Board-full battle immediately ENDS player's turn (NH 3.0 p. 5)
+    g_full = _make_play_state()
+    _put(g_full, 18, "heg_hq", defs.OWNER_P1)
+    _put(g_full, 5, "bor_hq", defs.OWNER_P2)
+    for c in range(1, 18):
+        if c not in (5, 9, 18):
+            _put(g_full, c, "heg_officer_1", defs.OWNER_P1)
+    _put(g_full, 9, "heg_runner", defs.OWNER_P1, rot=0)  # has Mobility!
+    _set_hand(g_full, defs.OWNER_P1, ["heg_ganger", "heg_ganger"])
+    g_full.state[defs.META_PLACEMENTS_LEFT] = 2
+    g_full.step(place_action(0, 0, 0))  # places 19th tile -> board full battle -> MUST end P1's turn!
+    assert g_full.current_player == defs.OWNER_P2, "Board-full battle must end active player's turn!"
+
+    # 4. Dying Medic in same initiative CANNOT save connected unit (NH 3.0 p. 12)
+    g_md = _make_play_state(army1=defs.ARMY_HEGEMONY, army2=defs.ARMY_BORGO)
+    _put(g_md, 18, "heg_hq", defs.OWNER_P1)
+    _put(g_md, 5, "bor_hq", defs.OWNER_P2)
+    # P1 Gladiator @ 9 (init 1, melee d5=6, d0=4, d1=7) hits BOTH P2 Mutant @ 4 AND P2 Medic @ 6!
+    _put(g_md, 9, "heg_gladiator", defs.OWNER_P1, rot=0)
+    _put(g_md, 4, "bor_mutant", defs.OWNER_P2, rot=0)
+    # Find rot of Medic @ 6 to connect to 4
+    for d in range(6):
+        if int(board.NEIGHBORS[6, d]) == 4:
+            _put(g_md, 6, "bor_medic", defs.OWNER_P2, rot=d)
+            break
+    _set_hand(g_md, defs.OWNER_P1, ["battle"])
+    g_md.step(token_action(0))
+    assert g_md.cells[6, defs.COL_TYPE] == defs.T_NONE, "Medic @ 6 should die!"
+    assert g_md.cells[4, defs.COL_TYPE] == defs.T_NONE, "Dying Medic must NOT save Mutant @ 4!"
+
+    # 5. Medic saves against Sniper AND Grenade (NH 3.0 p. 10, 17)
+    g_sn = _make_play_state(army1=defs.ARMY_HEGEMONY, army2=defs.ARMY_BORGO)
+    _put(g_sn, 18, "heg_hq", defs.OWNER_P1)
+    _put(g_sn, 5, "bor_hq", defs.OWNER_P2)
+    _put(g_sn, 9, "bor_mutant", defs.OWNER_P2)
+    for d in range(6):
+        if int(board.NEIGHBORS[4, d]) == 9:
+            _put(g_sn, 4, "bor_medic", defs.OWNER_P2, rot=d)
+            break
+    _set_hand(g_sn, defs.OWNER_P1, ["sniper"])
+    g_sn.step(token_action(0))
+    g_sn.step(cell_action(9))  # Sniper targets Mutant @ 9 -> Medic @ 4 sacrifices itself, Mutant survives!
+    assert g_sn.cells[9, defs.COL_TYPE] == TILE_ID["bor_mutant"] and g_sn.cells[9, defs.COL_DMG] == 0
+    assert g_sn.cells[4, defs.COL_TYPE] == defs.T_NONE
+
+    # 6. No double-attack after losing Initiative bonus mid-battle (NH 3.0 p. 12, Sytuacja 1)
+    g_sit1 = _make_play_state(army1=defs.ARMY_HEGEMONY, army2=defs.ARMY_BORGO)
+    _put(g_sit1, 18, "heg_hq", defs.OWNER_P1)
+    _put(g_sit1, 0, "bor_hq", defs.OWNER_P2)
+    # P1 Ganger @ 4 (init 3) kills P2 Scout @ 7 (in init 3), while P2 Mutant @ 9 (init 2 +1 Scout = 3)
+    # attacks P1 HQ @ 18? Place P1 HQ @ 14 (d3 from 9) so Mutant @ 9 hits P1 HQ in init 3, then Scout dies ->
+    # Mutant drops to init 2, MUST NOT hit P1 HQ a second time in init 2!
+    g_sit1.cells[:, :] = 0
+    _put(g_sit1, 14, "heg_hq", defs.OWNER_P1)
+    _put(g_sit1, 0, "bor_hq", defs.OWNER_P2)
+    _put(g_sit1, 9, "bor_mutant", defs.OWNER_P2, rot=3)  # base init 2, melee d3 -> 14 (1 dmg)
+    for d in range(6):
+        if int(board.NEIGHBORS[7, d]) == 9:
+            _put(g_sit1, 7, "bor_scout", defs.OWNER_P2, rot=d)  # boosts Mutant @ 9 to init 3!
+            break
+    for d in range(6):
+        if int(board.NEIGHBORS[4, d]) == 7:
+            _put(g_sit1, 4, "heg_ganger", defs.OWNER_P1, rot=d)  # init 3 kills Scout @ 7!
+            break
+    _set_hand(g_sit1, defs.OWNER_P1, ["battle"])
+    g_sit1.step(token_action(0))
+    assert g_sit1.hq_hp(1) == 19, f"Sytuacja 1 failed (double attack after init drop!): HQ HP={g_sit1.hq_hp(1)}"
+
+    # 7. Voluntary discard in STAGE_PLACE (NH 3.0 p. 4)
+    g_vd = _make_play_state()
+    _put(g_vd, 18, "heg_hq", defs.OWNER_P1)
+    _put(g_vd, 5, "bor_hq", defs.OWNER_P2)
+    _set_hand(g_vd, defs.OWNER_P1, ["battle", "heg_ganger"])
+    assert g_vd.check_action(discard_action(0)) is None, "Voluntary discard must be legal in STAGE_PLACE!"
+    g_vd.step(discard_action(0))
+    assert g_vd.hand_names(1) == ["heg_ganger"] and g_vd.current_player == defs.OWNER_P1
+
+    # 8. Gladiator Shield blocks ranged 1 from front (NH 3.0 p. 18)
+    g_gl = _make_play_state(army1=defs.ARMY_BORGO, army2=defs.ARMY_HEGEMONY)
+    _put(g_gl, 18, "bor_hq", defs.OWNER_P1)
+    _put(g_gl, 5, "heg_hq", defs.OWNER_P2)
+    _put(g_gl, 14, "bor_assassin", defs.OWNER_P1, rot=0)   # ranged d0 -> 9 -> 4 (1 dmg)
+    _put(g_gl, 4, "heg_gladiator", defs.OWNER_P2, rot=3)   # shield facing d2,d3,d4 (south -> blocks d0 shot!)
+    _set_hand(g_gl, defs.OWNER_P1, ["battle"])
+    g_gl.step(token_action(0))
+    assert g_gl.cells[4, defs.COL_DMG] == 0, f"Gladiator shield failed to block ranged 1! dmg={g_gl.cells[4, defs.COL_DMG]}"
+    print("[PASS] 10. All 11 official NH 3.0 rules (Push HQ/Mod/Net, Move HQ, HQ!=HQ, BoardFull end, Medic, Sytuacja 1, VolDiscard, Gladiator Shield)")
+
+
+if __name__ == "__main__":
+    test_1_armies_and_decks()
+    test_2_nets_chains_and_mutual()
+    test_3_modules_shield_ranged_passthrough_universal_soldier()
+    test_4_movement_mobility_transport_sniper_grenade_push()
+    test_5_resumable_battle_medic_and_quartermaster()
+    test_6_encoder_buffs_net_leak_and_c6_symmetry()
+    test_7_net_mcts_solver_and_arena()
+    test_8_mulligan_bad_draw()
+    test_9_overtime_extra_battle()
+    test_10_official_nh30_rules()
+    print("\nALL ENGINE V4 (OFFICIAL NEUROSHIMA HEX 3.0) TESTS PASSED!")

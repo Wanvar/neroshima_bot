@@ -1,12 +1,8 @@
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-import numpy as np
-from torch_geometric.nn import GCNConv, global_mean_pool
 
-
-import game
-from game import GameState
+from src.nhex import game_bak
+from src.nhex.game_bak import GameState
 
 
 class ValueMLP(nn.Module):

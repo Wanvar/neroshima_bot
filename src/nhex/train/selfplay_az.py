@@ -38,16 +38,27 @@ from ..encode import full as encode_full
 from ..engine import rules, state as est
 from ..mcts.gumbel import GumbelConfig, gumbel_search_batch
 from ..models.compat import engine_metadata, inspect_checkpoint
-from ..models.hex_hybrid_net import HexHybridNet, compute_az_loss
+from ..models.hex_hybrid_net import HexHybridNet, MODEL_PRESETS, compute_az_loss, get_model_preset
+from .shards import katago_window_size, load_shards_concat, save_shard
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
 
 class ReplayBuffer:
-    """Compact ring-buffer storing raw states, improved policy, outcomes, and playout cap mask."""
+    """
+    FIFO ring-buffer with KataGo-style sublinear growing training window W(N)
+    and optional gentle recency weighting.
+    """
 
-    def __init__(self, capacity: int = 300_000):
+    def __init__(
+        self,
+        capacity: int = 500_000,
+        min_window: int = 120_000,
+        window_alpha: float = 0.75,
+    ):
         self.capacity = int(capacity)
+        self.min_window = int(min_window)
+        self.window_alpha = float(window_alpha)
         self.states = np.empty((capacity, defs.STATE_LEN), dtype=np.int8)
         self.policies = np.empty((capacity, encode_full.POLICY_SIZE), dtype=np.float32)
         self.wdl = np.empty(capacity, dtype=np.int8)
@@ -56,6 +67,20 @@ class ReplayBuffer:
         self.policy_mask = np.empty(capacity, dtype=np.float32)
         self.size = 0
         self.cursor = 0
+        self.total_added = 0
+
+    def active_window_size(self) -> int:
+        if self.size == 0:
+            return 0
+        if self.window_alpha <= 0.0:
+            return self.size
+        target_w = katago_window_size(
+            self.total_added,
+            min_window=self.min_window,
+            max_window=self.capacity,
+            alpha=self.window_alpha,
+        )
+        return min(self.size, target_w)
 
     def add_game(
         self,
@@ -99,7 +124,88 @@ class ReplayBuffer:
             self.cursor = (self.cursor + 1) % self.capacity
             if self.size < self.capacity:
                 self.size += 1
+        self.total_added += n
         return n
+
+    def append_arrays(
+        self,
+        states: np.ndarray,
+        policies: np.ndarray,
+        wdl: np.ndarray,
+        hq_hp: np.ndarray,
+        policy_mask: np.ndarray,
+        legal_masks: np.ndarray | None = None,
+    ) -> int:
+        """Bulk-append chronological arrays into the FIFO ring buffer."""
+        n = int(len(states))
+        if n == 0:
+            return 0
+        if n > self.capacity:
+            cut = n - self.capacity
+            states = states[cut:]
+            policies = policies[cut:]
+            wdl = wdl[cut:]
+            hq_hp = hq_hp[cut:]
+            policy_mask = policy_mask[cut:]
+            if legal_masks is not None:
+                legal_masks = legal_masks[cut:]
+            n = self.capacity
+
+        if legal_masks is None:
+            legal_masks = encode_full.legal_policy_masks_batch(states)
+
+        first = min(n, self.capacity - self.cursor)
+        c0 = self.cursor
+        self.states[c0: c0 + first] = states[:first]
+        self.policies[c0: c0 + first] = policies[:first]
+        self.wdl[c0: c0 + first] = wdl[:first]
+        self.hq_hp[c0: c0 + first] = hq_hp[:first]
+        self.legal_masks[c0: c0 + first] = legal_masks[:first]
+        self.policy_mask[c0: c0 + first] = policy_mask[:first]
+
+        rem = n - first
+        if rem > 0:
+            self.states[:rem] = states[first:]
+            self.policies[:rem] = policies[first:]
+            self.wdl[:rem] = wdl[first:]
+            self.hq_hp[:rem] = hq_hp[first:]
+            self.legal_masks[:rem] = legal_masks[first:]
+            self.policy_mask[:rem] = policy_mask[first:]
+
+        self.cursor = (self.cursor + n) % self.capacity
+        self.size = min(self.capacity, self.size + n)
+        return n
+
+    def extract_recent(self, n_samples: int) -> dict[str, np.ndarray]:
+        """Extract the newest `n_samples` in chronological order (oldest -> newest)."""
+        k = max(0, min(int(n_samples), self.size))
+        if k == 0:
+            return {
+                "states": np.empty((0, defs.STATE_LEN), dtype=np.int8),
+                "policies": np.empty((0, encode_full.POLICY_SIZE), dtype=np.float32),
+                "wdl": np.empty(0, dtype=np.int8),
+                "hq_hp": np.empty((0, 2), dtype=np.float32),
+                "policy_mask": np.empty(0, dtype=np.float32),
+            }
+        start = (self.cursor - k) % self.capacity
+        if start + k <= self.capacity:
+            sl = slice(start, start + k)
+            return {
+                "states": self.states[sl].copy(),
+                "policies": self.policies[sl].copy(),
+                "wdl": self.wdl[sl].copy(),
+                "hq_hp": self.hq_hp[sl].copy(),
+                "policy_mask": self.policy_mask[sl].copy(),
+            }
+        first = self.capacity - start
+        second = k - first
+        return {
+            "states": np.concatenate((self.states[start:], self.states[:second]), axis=0),
+            "policies": np.concatenate((self.policies[start:], self.policies[:second]), axis=0),
+            "wdl": np.concatenate((self.wdl[start:], self.wdl[:second]), axis=0),
+            "hq_hp": np.concatenate((self.hq_hp[start:], self.hq_hp[:second]), axis=0),
+            "policy_mask": np.concatenate((self.policy_mask[start:], self.policy_mask[:second]), axis=0),
+        }
 
     def sample_indices(
         self,
@@ -108,20 +214,20 @@ class ReplayBuffer:
         recency_power: float = 0.75,
     ) -> np.ndarray:
         """
-        Sample from the FIFO ring-buffer with gentle recency bias (`recency_power < 1`
-        favors fresher self-play generations while retaining older buffer diversity;
-        `1.0` = strictly uniform).
+        Sample from the newest `active_window_size()` entries of the FIFO ring-buffer
+        with gentle recency bias (`recency_power < 1` favors fresher data; `1.0` = uniform).
         """
-        if self.size <= 1:
+        win = self.active_window_size()
+        if win <= 1:
             return np.zeros(batch_size, dtype=np.int64)
-        if recency_power == 1.0:
-            return rng.integers(0, self.size, size=batch_size)
-        # age=0 is newest (cursor-1), age=size-1 is oldest
-        u = rng.random(batch_size)
-        # Transform u in [0,1) so small ages occur more often when recency_power < 1
-        ages = (np.power(u, 1.0 / recency_power) * self.size).astype(np.int64)
-        ages = np.clip(ages, 0, self.size - 1)
         newest = (self.cursor - 1) % self.capacity
+        if recency_power == 1.0:
+            ages = rng.integers(0, win, size=batch_size)
+            return (newest - ages) % self.capacity
+        # age=0 is newest (cursor-1), age=win-1 is oldest in active window
+        u = rng.random(batch_size)
+        ages = (np.power(u, 1.0 / recency_power) * win).astype(np.int64)
+        ages = np.clip(ages, 0, win - 1)
         return (newest - ages) % self.capacity
 
     def save_to_dir(self, buf_dir: Path) -> None:
@@ -137,6 +243,7 @@ class ReplayBuffer:
             "size": int(self.size),
             "cursor": int(self.cursor),
             "capacity": int(self.capacity),
+            "total_added": int(self.total_added),
             "state_len": int(defs.STATE_LEN),
             "policy_size": int(encode_full.POLICY_SIZE),
         }
@@ -158,6 +265,35 @@ class ReplayBuffer:
         self.policy_mask[:n] = np.load(buf_dir / "policy_mask.npy")[:n]
         self.size = n
         self.cursor = int(meta["cursor"]) % self.capacity
+        self.total_added = int(meta.get("total_added", n))
+
+    def load_from_shards(
+        self,
+        shards_dir: Path,
+        max_iter: int | None = None,
+        total_added: int | None = None,
+        strict_tiles_hash: bool = False,
+    ) -> tuple[dict, list[str]]:
+        """Restore the newest `capacity` samples from immutable per-iteration shards."""
+        arrs, summary, warns = load_shards_concat(
+            shards_dir,
+            min_iter=0,
+            max_iter=max_iter,
+            max_samples_tail=self.capacity,
+            strict_tiles_hash=strict_tiles_hash,
+        )
+        self.size = 0
+        self.cursor = 0
+        self.append_arrays(
+            arrs["states"],
+            arrs["policies"],
+            arrs["wdl"],
+            arrs["hq_hp"],
+            arrs["policy_mask"],
+            legal_masks=None,
+        )
+        self.total_added = int(total_added) if (total_added is not None and total_added >= self.size) else self.size
+        return summary, warns
 
 
 def generate_selfplay_games(
@@ -190,9 +326,18 @@ def generate_selfplay_games(
     slot_hist_pl: list[list[int]] = [[] for _ in range(n_slots)]
     slot_hist_pm: list[list[float]] = [[] for _ in range(n_slots)]
 
+    # Stratified schedule covering all N_ARMIES x N_ARMIES matchups (incl. mirrors) evenly
+    n_pairs = defs.N_ARMIES * defs.N_ARMIES
+    matchup_sched: list[tuple[int, int]] = []
+    while len(matchup_sched) < n_games:
+        perm = rng.permutation(n_pairs)
+        for p in perm:
+            matchup_sched.append((int(p) // defs.N_ARMIES, int(p) % defs.N_ARMIES))
+
     games_started = 0
     for s in range(n_slots):
-        est.new_game(slot_states[s], int(rng.integers(1, 2**31 - 1)))
+        a1, a2 = matchup_sched[games_started]
+        est.new_game_armies(slot_states[s], int(rng.integers(1, 2**31 - 1)), a1, a2)
         games_started += 1
 
     games_done = 0
@@ -268,7 +413,7 @@ def generate_selfplay_games(
                         draws += 1
                     a1 = int(st[defs.META_ARMY_P1])
                     a2 = int(st[defs.META_ARMY_P2])
-                    if a1 != a2:
+                    if (a1 == defs.ARMY_HEGEMONY and a2 == defs.ARMY_BORGO) or (a1 == defs.ARMY_BORGO and a2 == defs.ARMY_HEGEMONY):
                         heg_vs_bor_games += 1
                         heg_owner = defs.OWNER_P1 if a1 == defs.ARMY_HEGEMONY else defs.OWNER_P2
                         if w == heg_owner:
@@ -284,7 +429,8 @@ def generate_selfplay_games(
                 slot_hist_pm[slot].clear()
 
                 if games_started < n_games:
-                    est.new_game(slot_states[slot], int(rng.integers(1, 2**31 - 1)))
+                    a1, a2 = matchup_sched[games_started]
+                    est.new_game_armies(slot_states[slot], int(rng.integers(1, 2**31 - 1)), a1, a2)
                     games_started += 1
                 else:
                     slot_active[slot] = False
@@ -454,10 +600,11 @@ def _save_training_checkpoint(
     model_config: dict,
     best_s3_score: float,
     keep_snapshot: bool = False,
+    use_shards: bool = True,
 ) -> Path:
     meta = engine_metadata()
     payload = {
-        "format": "nhex_selfplay_resume_v1",
+        "format": "nhex_selfplay_resume_v2",
         "iteration": int(iteration),
         "total_iterations": int(total_iterations),
         "model_state_dict": model.state_dict(),
@@ -470,6 +617,7 @@ def _save_training_checkpoint(
         "model_config": model_config,
         "engine_meta": meta,
         "best_s3_score": float(best_s3_score),
+        "total_samples_seen": int(buffer.total_added),
     }
 
     latest_pt = run_dir / "train_state_latest.pt"
@@ -481,16 +629,22 @@ def _save_training_checkpoint(
         snap_pt = run_dir / f"train_state_it{iteration:03d}.pt"
         torch.save(payload, snap_pt)
 
-    buf_dir = run_dir / "buffer_ckpt"
-    buffer.save_to_dir(buf_dir)
+    buf_dir_name = ""
+    if not use_shards:
+        buf_dir = run_dir / "buffer_ckpt"
+        buffer.save_to_dir(buf_dir)
+        buf_dir_name = buf_dir.name
 
     manifest = {
-        "format": "nhex_selfplay_resume_v1",
+        "format": "nhex_selfplay_resume_v2",
         "iteration": int(iteration),
         "total_iterations": int(total_iterations),
         "checkpoint_file": latest_pt.name,
-        "buffer_dir": buf_dir.name,
+        "shards_dir": "shards" if use_shards else "",
+        "buffer_dir": buf_dir_name,
         "buffer_size": int(buffer.size),
+        "active_window": int(buffer.active_window_size()),
+        "total_samples_seen": int(buffer.total_added),
         "best_s3_score": float(best_s3_score),
         "model_config": model_config,
         "engine_meta": meta,
@@ -507,6 +661,13 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Optimized Gumbel AlphaZero self-play for HexHybridNet")
     p.add_argument("--init-checkpoint", type=str, default="")
     p.add_argument(
+        "--preset",
+        type=str,
+        default="medium",
+        choices=tuple(MODEL_PRESETS),
+        help="Model preset when starting from random weights (compact / medium / large)",
+    )
+    p.add_argument(
         "--resume",
         type=str,
         default="",
@@ -518,6 +679,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=42)
 
     p.add_argument("--iterations", type=int, default=25)
+    p.add_argument(
+        "--lr-schedule-iters",
+        type=int,
+        default=0,
+        help="Total cosine LR schedule horizon (0 = use --iterations; set e.g. 300 for multi-session runs)",
+    )
     p.add_argument("--games-per-iter", type=int, default=192)
     p.add_argument("--warmup-games", type=int, default=384, help="On-policy buffer warmup games before Iter 1")
     p.add_argument("--parallel-games", type=int, default=64)
@@ -527,7 +694,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--fast-considered", type=int, default=6)
     p.add_argument("--full-search-prob", type=float, default=0.25)
 
-    p.add_argument("--buffer-capacity", type=int, default=250_000)
+    p.add_argument("--buffer-capacity", type=int, default=500_000, help="Max KataGo sliding window size (W_max)")
+    p.add_argument("--min-window", type=int, default=120_000, help="Initial KataGo sliding window size (W_min)")
+    p.add_argument("--window-alpha", type=float, default=0.75, help="KataGo power-law window exponent (0 = fixed)")
+    p.add_argument("--no-shards", action="store_true", help="Disable per-iteration shards/iter_XXXX.npz saving")
+    p.add_argument("--gumbel-scale", type=float, default=0.65, help="Opening Gumbel noise scale (full search)")
+    p.add_argument("--gumbel-late-scale", type=float, default=0.20, help="Late-game Gumbel scale (turn >= 12)")
+    p.add_argument("--gumbel-final-scale", type=float, default=0.05, help="Final/overtime/battle-choice Gumbel scale")
     p.add_argument("--recency-power", type=float, default=0.75, help="Recency sampling bias (<1 favors fresher data)")
     p.add_argument("--replay-ratio", type=float, default=2.0, help="Target gradient samples per new self-play sample")
     p.add_argument("--train-steps", type=int, default=0, help="If >0 overrides dynamic replay-ratio step count")
@@ -540,7 +713,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no-cuda-graphs", action="store_true")
 
     p.add_argument("--eval-every", type=int, default=5)
-    p.add_argument("--eval-games", type=int, default=30)
+    p.add_argument("--eval-games", type=int, default=32)
     p.add_argument("--eval-sims", type=int, default=24)
     p.add_argument("--promote-threshold", type=float, default=0.51)
     return p.parse_args()
@@ -586,29 +759,23 @@ def main() -> None:
         scaler = torch.amp.GradScaler("cuda") if (use_amp and amp_dtype == torch.float16) else None
 
         if resume_ckpt is not None:
-            model_config = resume_ckpt["model_config"]
+            sd_res = resume_ckpt["model_state_dict"]
+            model_config = dict(resume_ckpt["model_config"])
+            model_config.setdefault("arch_version", 2 if "tile_embedding.0.weight" in sd_res else 1)
             model = HexHybridNet(**model_config).to(device)
-            model.load_state_dict(resume_ckpt["model_state_dict"], strict=True)
+            model.load_state_dict(sd_res, strict=True)
             log(f"[resume] Loaded compatible training state from iter {resume_ckpt['iteration']} ({args.resume})")
             for w in resume_warnings:
                 log(f"[resume][WARN] {w}")
         elif args.init_checkpoint:
             model, init_ckpt = load_hex_hybrid_checkpoint(args.init_checkpoint, device=device, verify=True)
-            model_config = init_ckpt.get("model_config", {})
-            log(f"[init] Verified & loaded warm-start checkpoint: {args.init_checkpoint}")
+            model_config = dict(init_ckpt.get("model_config", {}))
+            model_config["arch_version"] = model.arch_version
+            log(f"[init] Verified & loaded warm-start checkpoint: {args.init_checkpoint} (arch_v{model.arch_version})")
         else:
-            model_config = {
-                "d_model": 96,
-                "d_edge": 36,
-                "nhead": 6,
-                "num_layers": 4,
-                "dim_feedforward": 192,
-                "d_policy_pair": 48,
-                "dropout": 0.05,
-                "value_dropout": 0.20,
-            }
+            model_config = get_model_preset(args.preset)
             model = HexHybridNet(**model_config).to(device)
-            log("[init] Starting fresh Compact HexHybridNet from random weights")
+            log(f"[init] Starting fresh HexHybridNet preset={args.preset} from random weights ({model_config})")
 
         # Continuous EMA actor generates self-play games (avoids 30-game gating stalls!)
         actor_model = HexHybridNet(**model_config).to(device)
@@ -627,11 +794,18 @@ def main() -> None:
             best_model.enable_cuda_graphs()
 
         optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+        lr_horizon = args.lr_schedule_iters if args.lr_schedule_iters > 0 else args.iterations
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer, T_max=max(1, args.iterations), eta_min=args.min_lr
+            optimizer, T_max=max(1, lr_horizon), eta_min=args.min_lr
         )
-        buffer = ReplayBuffer(capacity=args.buffer_capacity)
+        buffer = ReplayBuffer(
+            capacity=args.buffer_capacity,
+            min_window=args.min_window,
+            window_alpha=args.window_alpha,
+        )
         train_rng = np.random.default_rng(args.seed + 500)
+        shards_dir = run_dir / "shards"
+        use_shards = not args.no_shards
 
         if resume_ckpt is not None:
             optimizer.load_state_dict(resume_ckpt["optimizer_state_dict"])
@@ -642,16 +816,36 @@ def main() -> None:
                 scaler.load_state_dict(resume_ckpt["scaler_state_dict"])
             if "train_rng_state" in resume_ckpt:
                 train_rng.bit_generator.state = resume_ckpt["train_rng_state"]
-            if resume_buf_dir is not None and (resume_buf_dir / "buffer_meta.json").exists():
+            res_total_seen = resume_ckpt.get("total_samples_seen")
+            res_iter = int(resume_ckpt["iteration"])
+            if shards_dir.exists() and any(shards_dir.glob("iter_*.npz")):
+                s_summary, s_warns = buffer.load_from_shards(
+                    shards_dir,
+                    max_iter=res_iter,
+                    total_added=int(res_total_seen) if res_total_seen is not None else None,
+                    strict_tiles_hash=args.strict_tiles_hash,
+                )
+                for sw in s_warns:
+                    log(f"[resume][WARN] {sw}")
+                log(
+                    f"[resume] Restored ReplayBuffer from {s_summary['n_shards']} shards "
+                    f"(iter {s_summary['iter_min']}..{s_summary['iter_max']}): "
+                    f"buf={buffer.size:,}, win={buffer.active_window_size():,}, total_seen={buffer.total_added:,}"
+                )
+            elif resume_buf_dir is not None and (resume_buf_dir / "buffer_meta.json").exists():
                 buffer.load_from_dir(resume_buf_dir)
-                log(f"[resume] Restored ReplayBuffer: {buffer.size:,} samples (cursor={buffer.cursor:,})")
+                log(
+                    f"[resume] Restored legacy ReplayBuffer: {buffer.size:,} samples "
+                    f"(win={buffer.active_window_size():,}, cursor={buffer.cursor:,})"
+                )
 
         full_cfg = GumbelConfig(
             num_simulations=args.num_simulations,
             max_considered_actions=args.max_considered,
             add_gumbel_noise=True,
-            gumbel_scale=1.0,
-            gumbel_late_scale=0.65,
+            gumbel_scale=args.gumbel_scale,
+            gumbel_late_scale=args.gumbel_late_scale,
+            gumbel_final_scale=args.gumbel_final_scale,
             gumbel_late_turn=12,
             randomize_undrawn=True,
             target_eval_batch=64,
@@ -661,8 +855,9 @@ def main() -> None:
                 num_simulations=args.fast_simulations,
                 max_considered_actions=args.fast_considered,
                 add_gumbel_noise=True,
-                gumbel_scale=0.50,
-                gumbel_late_scale=0.35,
+                gumbel_scale=min(args.gumbel_scale, 0.45),
+                gumbel_late_scale=min(args.gumbel_late_scale, 0.15),
+                gumbel_final_scale=args.gumbel_final_scale,
                 gumbel_late_turn=12,
                 randomize_undrawn=True,
                 target_eval_batch=64,
@@ -703,7 +898,8 @@ def main() -> None:
         log(
             f"SelfPlay: iters={start_iter}..{args.iterations}, warmup={args.warmup_games}g, games/iter={args.games_per_iter}, "
             f"parallel={args.parallel_games}, full={args.num_simulations}s ({args.full_search_prob*100:.0f}%), "
-            f"fast={args.fast_simulations}s, buf_cap={args.buffer_capacity:,}, save_state_every={args.save_state_every}"
+            f"fast={args.fast_simulations}s, window={args.min_window:,}->{args.buffer_capacity:,} (a={args.window_alpha}), "
+            f"gumbel={args.gumbel_scale}/{args.gumbel_late_scale}/{args.gumbel_final_scale}, shards={use_shards}"
         )
         log("=" * 84)
 
@@ -740,10 +936,24 @@ def main() -> None:
                     full_search_prob=args.full_search_prob,
                     seed=args.seed + 999,
                 )
+                w_shard_note = ""
+                if use_shards and int(w_stats["samples"]) > 0:
+                    w_rec = buffer.extract_recent(int(w_stats["samples"]))
+                    w_sp = save_shard(
+                        shards_dir,
+                        iteration=0,
+                        states=w_rec["states"],
+                        policies=w_rec["policies"],
+                        wdl=w_rec["wdl"],
+                        hq_hp=w_rec["hq_hp"],
+                        policy_mask=w_rec["policy_mask"],
+                        extra_meta={"kind": "warmup", "games": int(w_stats["games"])},
+                    )
+                    w_shard_note = f" | shard={w_sp.name} ({w_sp.stat().st_size / 1e6:.2f}MB)"
                 log(
                     f"[Warmup] Pre-populated buffer with {int(w_stats['games'])} on-policy games -> "
                     f"{buffer.size:,} samples in {w_stats['sec']:.1f}s ({w_stats['games_per_min']:.0f} g/min) | "
-                    f"draws={w_stats['draw_rate']*100:.1f}% HegVsBor={w_stats['heg_vs_bor_rate']*100:.1f}%"
+                    f"draws={w_stats['draw_rate']*100:.1f}% HegVsBor={w_stats['heg_vs_bor_rate']*100:.0f}%{w_shard_note}"
                 )
 
             best_s3_score = b_s3.score_a
@@ -762,6 +972,21 @@ def main() -> None:
                 full_search_prob=args.full_search_prob,
                 seed=args.seed + it * 10_000,
             )
+
+            shard_note = ""
+            if use_shards and int(sp_stats["samples"]) > 0:
+                it_rec = buffer.extract_recent(int(sp_stats["samples"]))
+                it_sp = save_shard(
+                    shards_dir,
+                    iteration=it,
+                    states=it_rec["states"],
+                    policies=it_rec["policies"],
+                    wdl=it_rec["wdl"],
+                    hq_hp=it_rec["hq_hp"],
+                    policy_mask=it_rec["policy_mask"],
+                    extra_meta={"games": int(sp_stats["games"]), "draw_rate": round(sp_stats["draw_rate"], 4)},
+                )
+                shard_note = f", sh={it_sp.stat().st_size / 1e6:.1f}M"
 
             # Dynamic step count proportional to new samples (prevents cold-buffer overfitting)
             if args.train_steps > 0:
@@ -876,7 +1101,8 @@ def main() -> None:
             log(
                 f"[Iter {it:02d}/{args.iterations:02d}] "
                 f"sp={int(sp_stats['games'])}g/{sp_stats['sec']:.1f}s ({sp_stats['games_per_min']:.0f} g/min, "
-                f"buf={buffer.size:,}, dr={sp_stats['draw_rate']*100:.1f}%, H/B={sp_stats['heg_vs_bor_rate']*100:.0f}%) | "
+                f"win={buffer.active_window_size():,}/{buffer.total_added:,}{shard_note}, "
+                f"dr={sp_stats['draw_rate']*100:.1f}%, H/B={sp_stats['heg_vs_bor_rate']*100:.0f}%) | "
                 f"tr={eff_steps}st/{tr_sec:.1f}s lr={cur_lr:.1e} loss={tr_stats['loss']:.4f} "
                 f"(pol={tr_stats['policy_loss']:.4f}, wdl={tr_stats['wdl_loss']:.4f}, hq={tr_stats['hq_loss']:.4f})"
                 f"{eval_str}"
@@ -920,8 +1146,12 @@ def main() -> None:
                     model_config=model_config,
                     best_s3_score=best_s3_score,
                     keep_snapshot=(it % max(10, args.save_state_every * 2) == 0 or it == args.iterations),
+                    use_shards=use_shards,
                 )
-                log(f"  [ckpt] Saved resumable training state -> {manifest_p.name} (iter={it}, buf={buffer.size:,})")
+                log(
+                    f"  [ckpt] Saved resumable training state -> {manifest_p.name} "
+                    f"(iter={it}, win={buffer.active_window_size():,}, total={buffer.total_added:,})"
+                )
     finally:
         log_f.close()
 

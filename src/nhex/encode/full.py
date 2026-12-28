@@ -35,20 +35,28 @@ from ..tiles import (
     CAT_UNIT,
     CATEGORY,
     DRAWABLE_ANY,
+    HAS_ENEMY_INIT,
+    HAS_EXTRA_ACT,
     HAS_MEDIC,
     HAS_MOD_INIT,
     HAS_MOD_MELEE,
     HAS_MOD_RANGED,
     HAS_QM,
+    HAS_SCOPER,
     HAS_TRANSPORT,
     HP,
     INIT_MASK,
+    IS_CLOWN,
     IS_MOBILE,
+    IS_RECON,
+    MOD_ENEMY_INIT_ROT,
+    MOD_EXTRA_ACT_ROT,
     MOD_INIT_ROT,
     MOD_MEDIC_ROT,
     MOD_MELEE_ROT,
     MOD_QM_ROT,
     MOD_RANGED_ROT,
+    MOD_SCOPER_ROT,
     MOD_TRANSPORT_ROT,
     N_TYPES,
     NET_ROT,
@@ -79,7 +87,7 @@ assert POLICY_SIZE == 482
 N_INIT_SLOTS = defs.MAX_INITIATIVE + 1   # 8
 ATK_NORM = 4.0                           # keeps strong resolution for typical 1..4 attacks
 BUFF_NORM = 3.0
-MAX_UNIT_HP = float(max(2, int(HP[UNIT_TYPES].max())))
+MAX_UNIT_HP = float(max(3, int(HP[UNIT_TYPES].max())))
 HQ_MAX_HP = 20.0
 
 TF_INIT_OFF = 0                          # 8:  0..7   (effective initiative levels)
@@ -89,32 +97,36 @@ TF_PIERCING_OFF = TF_RANGED_OFF + defs.ATTACKS_LEN # 6: 20..25  (effective pierc
 TF_NET_OFF = TF_PIERCING_OFF + defs.ATTACKS_LEN    # 6: 26..31  (directional net)
 TF_SHIELD_OFF = TF_NET_OFF + defs.ATTACKS_LEN      # 6: 32..37  (directional shield)
 TF_MOD_CONN_OFF = TF_SHIELD_OFF + defs.ATTACKS_LEN # 6: 38..43  (module/HQ connection dirs)
-TF_MOD_TYPE_OFF = TF_MOD_CONN_OFF + defs.N_DIRS    # 6: 44..49  [melee, ranged, init, tr, med, qm]
-TF_OWNER_OFF = TF_MOD_TYPE_OFF + 6                 # 2: 50..51  [is_me, is_opp]
-TF_CAT_OFF = TF_OWNER_OFF + 2                      # 3: 52..54  [is_hq, is_unit, is_module]
-TF_TOK_OFF = TF_CAT_OFF + 3                        # 5: 55..59  [battle, move, sniper, push, grenade]
-TF_UNIT_HP = TF_TOK_OFF + 5                        # 1: 60
-TF_DMG_NORM = TF_UNIT_HP + 1                       # 1: 61
-TF_REM_RATIO = TF_DMG_NORM + 1                     # 1: 62
-TF_PENDING_DMG = TF_REM_RATIO + 1                  # 1: 63
-TF_BUFF_MELEE = TF_PENDING_DMG + 1                 # 1: 64      (signed buff_melee / 3)
-TF_BUFF_RANGED = TF_BUFF_MELEE + 1                 # 1: 65      (signed buff_ranged / 3)
-TF_BUFF_INIT = TF_BUFF_RANGED + 1                  # 1: 66      (signed buff_init / 3)
-TF_IS_NETTED = TF_BUFF_INIT + 1                    # 1: 67
-TF_IS_MOBILE = TF_IS_NETTED + 1                    # 1: 68
-TF_AVAIL_TR = TF_IS_MOBILE + 1                     # 1: 69
-TF_AVAIL_MOB = TF_AVAIL_TR + 1                     # 1: 70
-TF_HAS_MEDIC = TF_AVAIL_MOB + 1                    # 1: 71
-TF_HAS_QM = TF_HAS_MEDIC + 1                       # 1: 72
-TF_IS_SELECTED = TF_HAS_QM + 1                     # 1: 73
-TILE_FEAT_DIM = TF_IS_SELECTED + 1                 # 74
+TF_MOD_TYPE_OFF = TF_MOD_CONN_OFF + defs.N_DIRS    # 10: 44..53 [melee, ranged, init, tr, med, qm, extra_act, enemy_init, recon, scoper]
+TF_OWNER_OFF = TF_MOD_TYPE_OFF + 10                # 2:  54..55 [is_me, is_opp]
+TF_CAT_OFF = TF_OWNER_OFF + 2                      # 3:  56..58 [is_hq, is_unit, is_module]
+TF_TOK_OFF = TF_CAT_OFF + 3                        # 6:  59..64 [battle, move, sniper, push, grenade, bomb]
+TF_UNIT_HP = TF_TOK_OFF + 6                        # 1:  65
+TF_DMG_NORM = TF_UNIT_HP + 1                       # 1:  66
+TF_REM_RATIO = TF_DMG_NORM + 1                     # 1:  67
+TF_PENDING_DMG = TF_REM_RATIO + 1                  # 1:  68
+TF_BUFF_MELEE = TF_PENDING_DMG + 1                 # 1:  69     (signed buff_melee / 3)
+TF_BUFF_RANGED = TF_BUFF_MELEE + 1                 # 1:  70     (signed buff_ranged / 3)
+TF_BUFF_INIT = TF_BUFF_RANGED + 1                  # 1:  71     (signed buff_init / 3, neg for Saboteur)
+TF_IS_NETTED = TF_BUFF_INIT + 1                    # 1:  72
+TF_IS_MOBILE = TF_IS_NETTED + 1                    # 1:  73
+TF_AVAIL_TR = TF_IS_MOBILE + 1                     # 1:  74
+TF_AVAIL_MOB = TF_AVAIL_TR + 1                     # 1:  75
+TF_HAS_MEDIC = TF_AVAIL_MOB + 1                    # 1:  76
+TF_HAS_QM = TF_HAS_MEDIC + 1                       # 1:  77
+TF_HAS_EXTRA_ACT = TF_HAS_QM + 1                   # 1:  78     (Mother / Outpost HQ extra attack active)
+TF_IS_CLOWN = TF_HAS_EXTRA_ACT + 1                 # 1:  79     (Moloch Clown explosion capability)
+TF_IS_HIJACKED = TF_IS_CLOWN + 1                   # 1:  80     (Module hijacked by enemy Outpost Scoper)
+TF_IS_SELECTED = TF_IS_HIJACKED + 1                # 1:  81
+TILE_FEAT_DIM = TF_IS_SELECTED + 1                 # 82
 
-assert TILE_FEAT_DIM == 74
+assert TILE_FEAT_DIM == 82
 
 # --------------------------------------------------------------------------- #
-# Global feature schema (35 floats)
+# Global feature schema (47 floats)
 # --------------------------------------------------------------------------- #
-GLOBAL_FEAT_DIM = 35
+GLOBAL_FEAT_DIM = 4 + defs.N_STAGES + defs.N_ATOKS + 11 + 2 * defs.N_ARMIES + 2  # 47
+assert GLOBAL_FEAT_DIM == 47
 DECK_STAT_DIM = 3  # [count_norm, p_single, p_next_draw]
 
 # Union of all drawable tile types across all armies (used by DeckSetEncoder)
@@ -132,6 +144,9 @@ def _build_mod_conn_rot() -> np.ndarray:
         | (MOD_TRANSPORT_ROT > 0)
         | (MOD_MEDIC_ROT > 0)
         | (MOD_QM_ROT > 0)
+        | (MOD_EXTRA_ACT_ROT > 0)
+        | (MOD_ENEMY_INIT_ROT > 0)
+        | (MOD_SCOPER_ROT > 0)
     ).astype(np.int8)
     arr.flags.writeable = False
     return arr
@@ -149,7 +164,7 @@ def build_deck_tile_base_feats(owner_slot: int) -> np.ndarray:
     for k, t in enumerate(DECK_TILE_TYPES.tolist()):
         _write_tile_feat(
             feats[k], t, 0, 0, 0, owner_slot,
-            0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         )
     return feats
 
@@ -281,6 +296,8 @@ def _write_tile_feat(
     avail_mob: int,
     has_med: int,
     has_qm: int,
+    extra_act: int,
+    is_hijacked: int,
     is_selected: int,
 ):
     for f in range(TILE_FEAT_DIM):
@@ -288,13 +305,13 @@ def _write_tile_feat(
     if tile_type == defs.T_NONE:
         return
 
-    # 1. Effective initiative levels (shifted by buff_i; NOT zeroed by net!)
-    emask = battle.eff_init_mask(tile_type, buff_i)
+    # 1. Effective initiative levels (shifted by buff_i + Mother extra_act; NOT zeroed by net!)
+    emask = battle.eff_init_mask(tile_type, buff_i, extra_act)
     for lvl in range(N_INIT_SLOTS):
         if (emask >> lvl) & 1:
             out_row[TF_INIT_OFF + lvl] = 1.0
 
-    # 2. Effective directional attacks (base + buff where base > 0; NOT zeroed by net!)
+    # 2. Effective directional attacks (base + buff where base > 0; Gauss ignores buff_r; NOT zeroed by net!)
     for d in range(defs.ATTACKS_LEN):
         bm = int(ATTACK_ROT[tile_type, rot, d])
         if bm > 0:
@@ -312,10 +329,7 @@ def _write_tile_feat(
 
         bp = int(PIERCING_ROT[tile_type, rot, d])
         if bp > 0:
-            v = bp + buff_r
-            if v < 0:
-                v = 0
-            out_row[TF_PIERCING_OFF + d] = float(v) / ATK_NORM
+            out_row[TF_PIERCING_OFF + d] = float(bp) / ATK_NORM
 
         if NET_ROT[tile_type, rot, d] > 0:
             out_row[TF_NET_OFF + d] = 1.0
@@ -324,7 +338,7 @@ def _write_tile_feat(
         if MOD_CONN_ROT[tile_type, rot, d] > 0:
             out_row[TF_MOD_CONN_OFF + d] = 1.0
 
-    # 3. Module capability flags
+    # 3. Module capability flags (10 types)
     if HAS_MOD_MELEE[tile_type]:
         out_row[TF_MOD_TYPE_OFF + 0] = 1.0
     if HAS_MOD_RANGED[tile_type]:
@@ -337,6 +351,14 @@ def _write_tile_feat(
         out_row[TF_MOD_TYPE_OFF + 4] = 1.0
     if HAS_QM[tile_type]:
         out_row[TF_MOD_TYPE_OFF + 5] = 1.0
+    if HAS_EXTRA_ACT[tile_type]:
+        out_row[TF_MOD_TYPE_OFF + 6] = 1.0
+    if HAS_ENEMY_INIT[tile_type]:
+        out_row[TF_MOD_TYPE_OFF + 7] = 1.0
+    if IS_RECON[tile_type]:
+        out_row[TF_MOD_TYPE_OFF + 8] = 1.0
+    if HAS_SCOPER[tile_type]:
+        out_row[TF_MOD_TYPE_OFF + 9] = 1.0
 
     # 4. Owner & category
     out_row[TF_OWNER_OFF + owner_slot] = 1.0
@@ -349,10 +371,12 @@ def _write_tile_feat(
     elif cat == CAT_MODULE:
         out_row[TF_CAT_OFF + 2] = 1.0
 
-    # 5. Instant action token one-hot
+    # 5. Instant action token one-hot (battle, move, sniper, push, grenade, bomb)
     tk = int(TOKEN_KIND[tile_type])
     if 1 <= tk <= 5:
         out_row[TF_TOK_OFF + (tk - 1)] = 1.0
+    elif tk == defs.ATOK_BOMB:
+        out_row[TF_TOK_OFF + 5] = 1.0
 
     # 6. HP, damage & pending battle damage
     hp = float(HP[tile_type])
@@ -383,6 +407,12 @@ def _write_tile_feat(
         out_row[TF_HAS_MEDIC] = 1.0
     if has_qm != 0:
         out_row[TF_HAS_QM] = 1.0
+    if extra_act > 0:
+        out_row[TF_HAS_EXTRA_ACT] = 1.0
+    if IS_CLOWN[tile_type]:
+        out_row[TF_IS_CLOWN] = 1.0
+    if is_hijacked != 0:
+        out_row[TF_IS_HIJACKED] = 1.0
     if is_selected != 0:
         out_row[TF_IS_SELECTED] = 1.0
 
@@ -470,7 +500,12 @@ def encode_single_state(
     has_tr = np.empty(defs.N_CELLS, dtype=np.int8)
     has_med = np.empty(defs.N_CELLS, dtype=np.int8)
     has_qm = np.empty(defs.N_CELLS, dtype=np.int8)
-    battle.compute_board_modifiers(cells, is_netted, buff_m, buff_r, buff_i, has_tr, has_med, has_qm)
+    extra_act = np.empty(defs.N_CELLS, dtype=np.int8)
+    mod_own = np.empty(defs.N_CELLS, dtype=np.int8)
+    has_recon = np.empty(3, dtype=np.int8)
+    battle.compute_board_modifiers(
+        cells, is_netted, buff_m, buff_r, buff_i, has_tr, has_med, has_qm, extra_act, mod_own, has_recon
+    )
 
     src_sel = int(state[defs.META_SRC_CELL])
     aux_sel = int(state[defs.META_AUX_CELL])
@@ -491,6 +526,7 @@ def encode_single_state(
 
         avail_tr = 1 if ((not in_battle) and has_tr[c] != 0 and is_netted[c] == 0 and (flags & defs.CFLAG_USED_TRANSPORT) == 0) else 0
         avail_mob = 1 if ((not in_battle) and IS_MOBILE[t] != 0 and is_netted[c] == 0 and (flags & defs.CFLAG_USED_MOBILITY) == 0) else 0
+        hijacked = 1 if int(mod_own[c]) != owner else 0
         sel = 1 if (c == src_sel or c == aux_sel) else 0
 
         _write_tile_feat(
@@ -498,7 +534,7 @@ def encode_single_state(
             t, rot, dmg, int(pending[c]), owner_slot,
             int(buff_m[c]), int(buff_r[c]), int(buff_i[c]),
             int(is_netted[c]), avail_tr, avail_mob,
-            int(has_med[c]), int(has_qm[c]), sel,
+            int(has_med[c]), int(has_qm[c]), int(extra_act[c]), hijacked, sel,
         )
 
     # 2. Hands
@@ -511,7 +547,7 @@ def encode_single_state(
         if h < me_hlen:
             my_hand_mask_out[h] = True
             t = int(state[me_pile_off + me_ptr + h])
-            _write_tile_feat(my_hand_out[h], t, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+            _write_tile_feat(my_hand_out[h], t, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
         else:
             my_hand_mask_out[h] = False
             for f in range(TILE_FEAT_DIM):
@@ -526,7 +562,7 @@ def encode_single_state(
         if h < opp_hlen:
             opp_hand_mask_out[h] = True
             t = int(state[opp_pile_off + opp_ptr + h])
-            _write_tile_feat(opp_hand_out[h], t, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+            _write_tile_feat(opp_hand_out[h], t, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
         else:
             opp_hand_mask_out[h] = False
             for f in range(TILE_FEAT_DIM):
@@ -536,35 +572,52 @@ def encode_single_state(
     my_deck_left = _fill_deck_stats(state, me, deck_stats_out[0])
     opp_deck_left = _fill_deck_stats(state, opp, deck_stats_out[1])
 
-    # 4. Global state meta (35 floats)
+    # 4. Global state meta (47 floats)
     for g in range(GLOBAL_FEAT_DIM):
         global_out[g] = 0.0
 
+    off = 0
     phase = int(state[defs.META_PHASE])
     if 0 <= phase < 4:
-        global_out[phase] = 1.0
+        global_out[off + phase] = 1.0
+    off += 4
 
     stage = int(state[defs.META_STAGE])
     if 0 <= stage < defs.N_STAGES:
-        global_out[4 + stage] = 1.0
+        global_out[off + stage] = 1.0
+    off += defs.N_STAGES
 
     atok = int(state[defs.META_ACTIVE_TOKEN])
     if 0 <= atok < defs.N_ATOKS:
-        global_out[16 + atok] = 1.0
+        global_out[off + atok] = 1.0
+    off += defs.N_ATOKS
 
     turn_norm = float(state[defs.META_TURN]) / 80.0
-    global_out[24] = turn_norm if turn_norm < 1.5 else 1.5
-    global_out[25] = float(state[defs.META_PLACEMENTS_LEFT]) / float(defs.MAX_PLACEMENTS)
-    global_out[26] = float(state[defs.META_FINAL_LEFT]) / float(defs.FINAL_TURNS)
-    global_out[27] = float(my_deck_left) / float(defs.DECK_LEN)
-    global_out[28] = float(opp_deck_left) / float(defs.DECK_LEN)
-    global_out[29] = 1.0 if my_deck_left == 0 else 0.0
-    global_out[30] = 1.0 if opp_deck_left == 0 else 0.0
-    global_out[31] = _effective_hq_hp(state, me) / HQ_MAX_HP
-    global_out[32] = _effective_hq_hp(state, opp) / HQ_MAX_HP
-    global_out[33] = float(me_hlen - opp_hlen) / float(defs.HAND_SIZE)
+    global_out[off + 0] = turn_norm if turn_norm < 1.5 else 1.5
+    global_out[off + 1] = float(state[defs.META_PLACEMENTS_LEFT]) / float(defs.MAX_PLACEMENTS)
+    global_out[off + 2] = float(state[defs.META_FINAL_LEFT]) / float(defs.FINAL_TURNS)
+    global_out[off + 3] = float(my_deck_left) / float(defs.DECK_LEN)
+    global_out[off + 4] = float(opp_deck_left) / float(defs.DECK_LEN)
+    global_out[off + 5] = 1.0 if my_deck_left == 0 else 0.0
+    global_out[off + 6] = 1.0 if opp_deck_left == 0 else 0.0
+    global_out[off + 7] = _effective_hq_hp(state, me) / HQ_MAX_HP
+    global_out[off + 8] = _effective_hq_hp(state, opp) / HQ_MAX_HP
+    global_out[off + 9] = float(me_hlen - opp_hlen) / float(defs.HAND_SIZE)
     b_init = int(state[defs.META_BATTLE_INIT])
-    global_out[34] = float(b_init + 1) / float(defs.MAX_INITIATIVE + 1) if b_init >= 0 else 0.0
+    global_out[off + 10] = float(b_init + 1) / float(defs.MAX_INITIATIVE + 1) if b_init >= 0 else 0.0
+    off += 11
+
+    my_army = int(state[defs.META_ARMY_P1]) if me == defs.OWNER_P1 else int(state[defs.META_ARMY_P2])
+    opp_army = int(state[defs.META_ARMY_P2]) if me == defs.OWNER_P1 else int(state[defs.META_ARMY_P1])
+    if 0 <= my_army < defs.N_ARMIES:
+        global_out[off + my_army] = 1.0
+    off += defs.N_ARMIES
+    if 0 <= opp_army < defs.N_ARMIES:
+        global_out[off + opp_army] = 1.0
+    off += defs.N_ARMIES
+
+    global_out[off + 0] = 1.0 if has_recon[me] != 0 else 0.0
+    global_out[off + 1] = 1.0 if has_recon[opp] != 0 else 0.0
 
 
 @njit(cache=True, nogil=True)
@@ -680,7 +733,7 @@ def rotate_state_c6(state, rot_step: int, out_state):
             out_state[dst_off + defs.COL_DMG] = state[src_off + defs.COL_DMG]
             fl = int(state[src_off + defs.COL_FLAGS])
             qm_raw = (fl & defs.CFLAG_QM_DIR_MASK) >> defs.CFLAG_QM_DIR_SHIFT
-            if qm_raw > 0:
+            if 1 <= qm_raw <= defs.N_DIRS:
                 new_dir = ((qm_raw - 1) + rot_step) % defs.N_DIRS
                 fl = (fl & ~defs.CFLAG_QM_DIR_MASK) | ((new_dir + 1) << defs.CFLAG_QM_DIR_SHIFT)
             out_state[dst_off + defs.COL_FLAGS] = fl

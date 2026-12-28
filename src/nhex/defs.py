@@ -16,7 +16,7 @@ Rules
 """
 from typing import NamedTuple
 
-LAYOUT_VERSION = 4
+LAYOUT_VERSION = 5
 
 # --------------------------------------------------------------------------- #
 # board geometry (neighbor / ray / relation tables live in board.py)
@@ -42,9 +42,11 @@ OWNER_P1 = 1
 OWNER_P2 = 2
 WINNER_DRAW = 3               # META_WINNER value (0 = game still running)
 
-N_ARMIES = 2
+N_ARMIES = 4
 ARMY_HEGEMONY = 0
 ARMY_BORGO = 1
+ARMY_MOLOCH = 2
+ARMY_OUTPOST = 3
 
 # --------------------------------------------------------------------------- #
 # compact cell: (type, owner, rot, dmg, flags). Dead / empty cell = all zeros.
@@ -62,7 +64,7 @@ CELL_BYTES = 5
 #   bit 1     : unit already used a Transport-granted move this turn
 #   bit 2     : unit already resolved its Quartermaster choice in current battle
 #   bit 3     : unit was already saved by a Medic on current initiative level
-#   bits 4..6 : Quartermaster conversion dir+1 (0 = none, 1..6 = dir 0..5)
+#   bits 4..6 : Quartermaster conversion dir+1 (0 = none, 1..6 = dir 0..5, 7 = Clown explode!)
 CFLAG_USED_MOBILITY = 1 << 0
 CFLAG_ACTED_BATTLE = 1 << 0
 CFLAG_USED_TRANSPORT = 1 << 1
@@ -70,14 +72,19 @@ CFLAG_QM_DONE = 1 << 2
 CFLAG_MEDIC_SAVED = 1 << 3
 CFLAG_QM_DIR_SHIFT = 4
 CFLAG_QM_DIR_MASK = 0x70
+CFLAG_CLOWN_EXPLODE_RAW = 7
 CFLAG_TURN_CLEAR_MASK = CFLAG_USED_MOBILITY | CFLAG_USED_TRANSPORT
 CFLAG_BATTLE_CLEAR_MASK = CFLAG_ACTED_BATTLE | CFLAG_QM_DONE | CFLAG_MEDIC_SAVED | CFLAG_QM_DIR_MASK
+
+# Per-battle bitflags in META_BATTLE_FLAGS (cleared at start of every initiative segment)
+BFLAG_CLOWN_P1_DONE = 1 << 0
+BFLAG_CLOWN_P2_DONE = 1 << 1
 
 # --------------------------------------------------------------------------- #
 # tiles (type ids and tables are in tiles.py; sizes are asserted there)
 # --------------------------------------------------------------------------- #
 T_NONE = 0                    # type 0 is always "empty"
-N_TILE_TYPES = 32             # none + 5 shared tokens + 15 Hegemony + 11 Borgo
+N_TILE_TYPES = 65             # none + 6 tokens + 15 Heg + 11 Bor + 19 Mol + 13 Out
 DECK_LEN = 34                 # tiles per player's draw pile (HQ is NOT in deck)
 
 # --------------------------------------------------------------------------- #
@@ -116,7 +123,8 @@ STAGE_MEDIC_PICK = 8          # Mandatory Medic choice: ACT_CELL(medic)
 STAGE_MEDIC_TARGET = 9        # Mandatory Medic target: ACT_CELL(wounded_ally)
 STAGE_QM_CHOICE = 10          # Resumable battle: ACT_MOVE(unit, dir) or ACT_END
 STAGE_MULLIGAN = 11           # All-tokens bad draw: ACT_DISCARD(0)=redraw or ACT_END=keep
-N_STAGES = 12
+STAGE_CLOWN_CHOICE = 12       # Resumable battle (Moloch Clown): ACT_SELECT(clown)=explode or ACT_END=normal
+N_STAGES = 13
 
 # Active token / ability context stored in META_ACTIVE_TOKEN
 ATOK_NONE = 0
@@ -127,7 +135,8 @@ ATOK_PUSH_BACK = 4
 ATOK_GRENADE = 5
 ATOK_BOARD_MOBILITY = 6
 ATOK_BOARD_TRANSPORT = 7
-N_ATOKS = 8
+ATOK_BOMB = 8
+N_ATOKS = 9
 
 # Battle trigger reason (META_BATTLE_REASON)
 BREASON_NONE = 0
@@ -138,12 +147,14 @@ BREASON_OVERTIME = 4          # Extra overtime battle -> always ends game
 
 # Resumable battle internal subphase (META_BATTLE_SUBPHASE)
 BSUB_IDLE = 0
-BSUB_QM_P1 = 1
-BSUB_QM_P2 = 2
-BSUB_HITS = 3
-BSUB_MEDIC_P1 = 4
-BSUB_MEDIC_P2 = 5
-BSUB_DEATH = 6
+BSUB_CLOWN_P1 = 1
+BSUB_CLOWN_P2 = 2
+BSUB_QM_P1 = 3
+BSUB_QM_P2 = 4
+BSUB_HITS = 5
+BSUB_MEDIC_P1 = 6
+BSUB_MEDIC_P2 = 7
+BSUB_DEATH = 8
 
 # --------------------------------------------------------------------------- #
 # flat state row: [ board | piles | pile_ptrs | hand_lens | pending_dmg | meta ]
@@ -227,6 +238,8 @@ EV_DEATH = 1
 EV_HIT_RANGED = 2
 EV_HIT_PIERCING = 3
 EV_MEDIC = 4
+EV_EXPLOSION = 5
+EV_BOMB = 6
 LOG_COLS = 6
 LOG_CAP = 2048
 

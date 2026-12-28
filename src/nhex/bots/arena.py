@@ -215,9 +215,13 @@ def play_match_batched(
     a_is_p1 = np.empty(n_games, dtype=np.bool_)
     active = np.ones(n_games, dtype=np.bool_)
 
+    n_pairs = defs.N_ARMIES * defs.N_ARMIES
     for g in range(n_games):
-        pair_seed = seed + (g // 2) * 17 + 1
-        est.new_game(states[g], pair_seed)
+        pair_idx = g // 2
+        pair_seed = seed + pair_idx * 17 + 1
+        a1 = (pair_idx // defs.N_ARMIES) % defs.N_ARMIES
+        a2 = pair_idx % defs.N_ARMIES
+        est.new_game_armies(states[g], pair_seed, a1, a2)
         a_is_p1[g] = (g % 2 == 0)
 
     alive = np.empty(defs.N_CELLS, dtype=np.int8)

@@ -42,6 +42,11 @@ FLAG_MODULE = 1 << 5
 FLAG_TRANSPORT = 1 << 6
 FLAG_MEDIC = 1 << 7
 FLAG_QUARTERMASTER = 1 << 8
+FLAG_CLOWN = 1 << 9
+FLAG_EXTRA_ACT = 1 << 10
+FLAG_ENEMY_INIT = 1 << 11
+FLAG_RECON = 1 << 12
+FLAG_SCOPER = 1 << 13
 
 _Z = (0, 0, 0, 0, 0, 0)
 _ALL6 = (1, 1, 1, 1, 1, 1)
@@ -49,6 +54,7 @@ _F1 = (1, 0, 0, 0, 0, 0)          # d0
 _F2 = (1, 1, 0, 0, 0, 0)          # d0, d1
 _F3 = (1, 1, 0, 0, 0, 1)          # d5, d0, d1
 _SIDE2 = (0, 1, 0, 0, 0, 1)       # d1, d5 (flanking front)
+_X4 = (1, 1, 0, 1, 1, 0)          # d0, d1, d3, d4 (4-sided Hunter-Killer)
 
 
 @dataclass(frozen=True)
@@ -68,25 +74,31 @@ class TileSpec:
     mod_transport: tuple[int, ...] = _Z  # directional Transport connection
     mod_medic: tuple[int, ...] = _Z      # directional Medic connection
     mod_qm: tuple[int, ...] = _Z         # directional Quartermaster connection
+    mod_extra_act: tuple[int, ...] = _Z  # directional Mother / Outpost HQ extra attack
+    mod_enemy_init: tuple[int, ...] = _Z # directional Saboteur (-1 init to enemies)
+    mod_scoper: tuple[int, ...] = _Z     # directional Scoper (hijacks enemy modules)
     mobility: bool = False
+    clown: bool = False
+    recon_center: bool = False
     token_kind: int = defs.ATOK_NONE     # ATOK_* for CAT_TOKEN
 
 
 # --------------------------------------------------------------------------- #
-# Master tile catalog (ORDER = tile type id, 0..31)
+# Master tile catalog (ORDER = tile type id, 0..64)
 # --------------------------------------------------------------------------- #
 TILE_SPECS: list[TileSpec] = [
     # 0: empty
     TileSpec("none", CAT_NONE),
 
-    # 1..5: Shared Instant Action Tokens
+    # 1..6: Shared Instant Action Tokens
     TileSpec("battle",    CAT_TOKEN, token_kind=defs.ATOK_BATTLE),
     TileSpec("move",      CAT_TOKEN, token_kind=defs.ATOK_MOVE),
     TileSpec("sniper",    CAT_TOKEN, token_kind=defs.ATOK_SNIPER),
     TileSpec("push_back", CAT_TOKEN, token_kind=defs.ATOK_PUSH_BACK),
     TileSpec("grenade",   CAT_TOKEN, token_kind=defs.ATOK_GRENADE),
+    TileSpec("bomb",      CAT_TOKEN, token_kind=defs.ATOK_BOMB),
 
-    # 6..20: HEGEMONY (1 HQ + 8 warriors + 6 modules)
+    # 7..21: HEGEMONY (1 HQ + 8 warriors + 6 modules)
     TileSpec("heg_hq", CAT_HQ, hp=20, inits=(0,), melee=_ALL6, mod_melee=_ALL6),
     TileSpec("heg_runner", CAT_UNIT, hp=1, inits=(2,), melee=_F1, mobility=True),
     TileSpec("heg_thug", CAT_UNIT, hp=1, inits=(2,), melee=(2, 1, 0, 0, 0, 1)),
@@ -103,7 +115,7 @@ TILE_SPECS: list[TileSpec] = [
     TileSpec("heg_transport", CAT_MODULE, hp=1, mod_transport=_ALL6),
     TileSpec("heg_quartermaster", CAT_MODULE, hp=1, mod_qm=_F1),
 
-    # 21..31: BORGO (1 HQ + 6 warriors + 4 modules)
+    # 22..32: BORGO (1 HQ + 6 warriors + 4 modules)
     TileSpec("bor_hq", CAT_HQ, hp=20, inits=(0,), melee=_ALL6, mod_init=_ALL6),
     TileSpec("bor_mutant", CAT_UNIT, hp=1, inits=(2,), melee=_F3),
     TileSpec("bor_claws", CAT_UNIT, hp=1, inits=(3,), melee=_F2),
@@ -115,6 +127,42 @@ TILE_SPECS: list[TileSpec] = [
     TileSpec("bor_officer", CAT_MODULE, hp=1, mod_melee=_F3),
     TileSpec("bor_super_officer", CAT_MODULE, hp=2, mod_melee=_F3),
     TileSpec("bor_scout", CAT_MODULE, hp=1, mod_init=_F3),
+
+    # 33..51: MOLOCH (1 HQ + 13 warriors + 5 modules; NH 3.0 PDF p. 16)
+    TileSpec("mol_hq", CAT_HQ, hp=20, inits=(0,), melee=_ALL6, mod_ranged=_ALL6),
+    TileSpec("mol_blocker", CAT_UNIT, hp=3, inits=(), shield=_F1),
+    TileSpec("mol_hybrid", CAT_UNIT, hp=1, inits=(3,), ranged=_F1),
+    TileSpec("mol_gauss_cannon", CAT_UNIT, hp=2, inits=(1,), piercing=_F1),
+    TileSpec("mol_juggernaut", CAT_UNIT, hp=2, inits=(1,), melee=(2, 0, 0, 0, 0, 0), ranged=(0, 1, 0, 0, 0, 0), shield=_F3),
+    TileSpec("mol_hunter_killer", CAT_UNIT, hp=1, inits=(3,), melee=_X4),
+    TileSpec("mol_clown", CAT_UNIT, hp=2, inits=(2,), melee=_F2, clown=True),
+    TileSpec("mol_armored_hunter", CAT_UNIT, hp=1, inits=(2,), melee=_ALL6, shield=_F2),
+    TileSpec("mol_armored_guard", CAT_UNIT, hp=1, inits=(2,), ranged=_SIDE2, shield=_F1),
+    TileSpec("mol_guard", CAT_UNIT, hp=1, inits=(2,), ranged=_F2),
+    TileSpec("mol_protector", CAT_UNIT, hp=2, inits=(1,), ranged=_F3),
+    TileSpec("mol_hornet", CAT_UNIT, hp=1, inits=(1,), melee=(2, 0, 0, 0, 0, 0)),
+    TileSpec("mol_net_fighter", CAT_UNIT, hp=1, inits=(), net=_F2),
+    TileSpec("mol_stormtrooper", CAT_UNIT, hp=2, inits=(2, 1), ranged=_F1),
+    TileSpec("mol_mother", CAT_MODULE, hp=1, mod_extra_act=_F1),
+    TileSpec("mol_medic", CAT_MODULE, hp=1, mod_medic=_F3),
+    TileSpec("mol_brain", CAT_MODULE, hp=1, mod_melee=_F3, mod_ranged=_F3),
+    TileSpec("mol_officer", CAT_MODULE, hp=1, mod_ranged=_F3),
+    TileSpec("mol_scout", CAT_MODULE, hp=1, mod_init=_F3),
+
+    # 52..64: OUTPOST / POSTERUNEK (1 HQ + 6 warriors + 6 modules; NH 3.0 PDF p. 15)
+    TileSpec("out_hq", CAT_HQ, hp=20, inits=(0,), melee=_ALL6, mod_extra_act=_ALL6),
+    TileSpec("out_runner", CAT_UNIT, hp=1, inits=(2,), melee=_F1, mobility=True),
+    TileSpec("out_hmg", CAT_UNIT, hp=1, inits=(2, 1), ranged=_F1),
+    TileSpec("out_commando", CAT_UNIT, hp=1, inits=(3,), ranged=_F1),
+    TileSpec("out_annihilator", CAT_UNIT, hp=1, inits=(2,), ranged=(2, 0, 0, 0, 0, 0)),
+    TileSpec("out_mobile_armor", CAT_UNIT, hp=1, inits=(3, 2), melee=(2, 0, 0, 0, 0, 0), ranged=(0, 1, 0, 0, 0, 0), mobility=True),
+    TileSpec("out_brawler", CAT_UNIT, hp=1, inits=(3,), melee=(2, 0, 0, 0, 0, 0)),
+    TileSpec("out_saboteur", CAT_MODULE, hp=1, mod_enemy_init=_ALL6),
+    TileSpec("out_recon_center", CAT_MODULE, hp=1, recon_center=True),
+    TileSpec("out_medic", CAT_MODULE, hp=1, mod_medic=_F3),
+    TileSpec("out_officer", CAT_MODULE, hp=1, mod_ranged=_ALL6),
+    TileSpec("out_scoper", CAT_MODULE, hp=1, mod_scoper=_ALL6),
+    TileSpec("out_scout", CAT_MODULE, hp=1, mod_init=_F3),
 ]
 
 N_TYPES = len(TILE_SPECS)
@@ -127,17 +175,22 @@ T_MOVE = TILE_ID["move"]
 T_SNIPER = TILE_ID["sniper"]
 T_PUSH_BACK = TILE_ID["push_back"]
 T_GRENADE = TILE_ID["grenade"]
+T_BOMB = TILE_ID["bomb"]
 T_HEG_HQ = TILE_ID["heg_hq"]
 T_BOR_HQ = TILE_ID["bor_hq"]
+T_MOL_HQ = TILE_ID["mol_hq"]
+T_OUT_HQ = TILE_ID["out_hq"]
 
 # --------------------------------------------------------------------------- #
 # Army deck definitions (each army: 1 HQ + 34 draw-pile tiles = 35 total)
 # --------------------------------------------------------------------------- #
-ARMY_NAMES = ("Hegemony", "Borgo")
+ARMY_NAMES = ("Hegemony", "Borgo", "Moloch", "Outpost")
 
 ARMY_HQ_SPECS: dict[int, str] = {
     defs.ARMY_HEGEMONY: "heg_hq",
     defs.ARMY_BORGO: "bor_hq",
+    defs.ARMY_MOLOCH: "mol_hq",
+    defs.ARMY_OUTPOST: "out_hq",
 }
 
 ARMY_DECK_SPECS: dict[int, dict[str, int]] = {
@@ -182,6 +235,53 @@ ARMY_DECK_SPECS: dict[int, dict[str, int]] = {
         "move": 4,
         "grenade": 1,
     },
+    defs.ARMY_MOLOCH: {
+        # Warriors (17)
+        "mol_blocker": 2,
+        "mol_hybrid": 2,
+        "mol_gauss_cannon": 1,
+        "mol_juggernaut": 1,
+        "mol_hunter_killer": 2,
+        "mol_clown": 1,
+        "mol_armored_hunter": 2,
+        "mol_armored_guard": 1,
+        "mol_guard": 1,
+        "mol_protector": 1,
+        "mol_hornet": 1,
+        "mol_net_fighter": 1,
+        "mol_stormtrooper": 1,
+        # Modules (6)
+        "mol_mother": 1,
+        "mol_medic": 2,
+        "mol_brain": 1,
+        "mol_officer": 1,
+        "mol_scout": 1,
+        # Instant Actions (11)
+        "bomb": 1,
+        "battle": 4,
+        "move": 1,
+        "push_back": 5,
+    },
+    defs.ARMY_OUTPOST: {
+        # Warriors (12)
+        "out_runner": 2,
+        "out_hmg": 1,
+        "out_commando": 5,
+        "out_annihilator": 2,
+        "out_mobile_armor": 1,
+        "out_brawler": 1,
+        # Modules (8)
+        "out_saboteur": 1,
+        "out_recon_center": 1,
+        "out_medic": 2,
+        "out_officer": 1,
+        "out_scoper": 1,
+        "out_scout": 2,
+        # Instant Actions (14)
+        "battle": 6,
+        "move": 7,
+        "sniper": 1,
+    },
 }
 
 
@@ -207,6 +307,8 @@ HP = _frozen(np.array([s.hp for s in TILE_SPECS], dtype=np.int8))
 CATEGORY = _frozen(np.array([s.category for s in TILE_SPECS], dtype=np.int8))
 TOKEN_KIND = _frozen(np.array([s.token_kind for s in TILE_SPECS], dtype=np.int8))
 IS_MOBILE = _frozen(np.array([1 if s.mobility else 0 for s in TILE_SPECS], dtype=np.int8))
+IS_CLOWN = _frozen(np.array([1 if s.clown else 0 for s in TILE_SPECS], dtype=np.int8))
+IS_RECON = _frozen(np.array([1 if s.recon_center else 0 for s in TILE_SPECS], dtype=np.int8))
 
 INIT_MASK = _frozen(np.array(
     [sum(1 << lvl for lvl in s.inits) for s in TILE_SPECS], dtype=np.int16
@@ -223,6 +325,9 @@ MOD_INIT_ROT = _build_rot_table(lambda s: s.mod_init)
 MOD_TRANSPORT_ROT = _build_rot_table(lambda s: s.mod_transport)
 MOD_MEDIC_ROT = _build_rot_table(lambda s: s.mod_medic)
 MOD_QM_ROT = _build_rot_table(lambda s: s.mod_qm)
+MOD_EXTRA_ACT_ROT = _build_rot_table(lambda s: s.mod_extra_act)
+MOD_ENEMY_INIT_ROT = _build_rot_table(lambda s: s.mod_enemy_init)
+MOD_SCOPER_ROT = _build_rot_table(lambda s: s.mod_scoper)
 
 HAS_MELEE = _frozen(ATTACK_ROT[:, 0, :].any(axis=1).astype(np.int8))
 HAS_RANGED = _frozen(RANGED_ROT[:, 0, :].any(axis=1).astype(np.int8))
@@ -235,6 +340,9 @@ HAS_MOD_INIT = _frozen(MOD_INIT_ROT[:, 0, :].any(axis=1).astype(np.int8))
 HAS_TRANSPORT = _frozen(MOD_TRANSPORT_ROT[:, 0, :].any(axis=1).astype(np.int8))
 HAS_MEDIC = _frozen(MOD_MEDIC_ROT[:, 0, :].any(axis=1).astype(np.int8))
 HAS_QM = _frozen(MOD_QM_ROT[:, 0, :].any(axis=1).astype(np.int8))
+HAS_EXTRA_ACT = _frozen(MOD_EXTRA_ACT_ROT[:, 0, :].any(axis=1).astype(np.int8))
+HAS_ENEMY_INIT = _frozen(MOD_ENEMY_INIT_ROT[:, 0, :].any(axis=1).astype(np.int8))
+HAS_SCOPER = _frozen(MOD_SCOPER_ROT[:, 0, :].any(axis=1).astype(np.int8))
 
 _FLAGS_ARR = np.zeros(N_TYPES, dtype=np.int16)
 for _t, _s in enumerate(TILE_SPECS):
@@ -257,6 +365,16 @@ for _t, _s in enumerate(TILE_SPECS):
         f |= FLAG_MEDIC
     if HAS_QM[_t]:
         f |= FLAG_QUARTERMASTER
+    if _s.clown:
+        f |= FLAG_CLOWN
+    if HAS_EXTRA_ACT[_t]:
+        f |= FLAG_EXTRA_ACT
+    if HAS_ENEMY_INIT[_t]:
+        f |= FLAG_ENEMY_INIT
+    if _s.recon_center:
+        f |= FLAG_RECON
+    if HAS_SCOPER[_t]:
+        f |= FLAG_SCOPER
     _FLAGS_ARR[_t] = f
 FLAGS = _frozen(_FLAGS_ARR)
 
@@ -264,6 +382,7 @@ _ALL_DIR_TABLES = (
     ATTACK_ROT, RANGED_ROT, PIERCING_ROT, NET_ROT, SHIELD_ROT,
     MOD_MELEE_ROT, MOD_RANGED_ROT, MOD_INIT_ROT,
     MOD_TRANSPORT_ROT, MOD_MEDIC_ROT, MOD_QM_ROT,
+    MOD_EXTRA_ACT_ROT, MOD_ENEMY_INIT_ROT, MOD_SCOPER_ROT,
 )
 
 # Smallest p in (1, 2, 3, 6) such that rotating by p leaves ALL directional tables identical
@@ -322,6 +441,7 @@ for _t, _s in enumerate(TILE_SPECS):
         _s.melee, _s.ranged, _s.piercing, _s.net, _s.shield,
         _s.mod_melee, _s.mod_ranged, _s.mod_init,
         _s.mod_transport, _s.mod_medic, _s.mod_qm,
+        _s.mod_extra_act, _s.mod_enemy_init, _s.mod_scoper,
     ):
         assert len(_vec) == defs.ATTACKS_LEN, _s.name
     assert all(0 <= lvl <= defs.MAX_INITIATIVE for lvl in _s.inits), _s.name

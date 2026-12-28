@@ -29,10 +29,11 @@ from ..bots.random_bot import RandomBot
 from ..encode import full as encode_full
 from ..engine import rng as erng, rules, state as est
 from ..models.compat import engine_metadata
-from ..models.hex_hybrid_net import HexHybridNet, compute_az_loss
+from ..models.hex_hybrid_net import HexHybridNet, MODEL_PRESETS, compute_az_loss, get_model_preset
+from .shards import load_shards_concat
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
-DATASET_FORMAT = "warmstart_searchbot_v3"
+DATASET_FORMAT = "warmstart_searchbot_v5"
 MAX_STEPS_PER_GAME = 420
 
 
@@ -50,23 +51,27 @@ def _generate_searchbot_games_jit(n_games: int, seed: int):
         s_rng = np.empty(1, dtype=np.uint64)
         erng.init(s_rng, base_seed ^ (np.uint64(g + 1) * np.uint64(0x9E3779B97F4A7C15)))
 
-        bucket = g % 20
+        n_pairs = defs.N_ARMIES * defs.N_ARMIES
+        pair_idx = g % n_pairs
+        a1 = pair_idx // defs.N_ARMIES
+        a2 = pair_idx % defs.N_ARMIES
+        bucket = (g // n_pairs) % 20
         if bucket < 10:
             d1, b1, d2, b2 = 2, 10, 2, 10
         elif bucket < 17:
-            if (g & 1) == 0:
+            if ((g // n_pairs) & 1) == 0:
                 d1, b1, d2, b2 = 3, 8, 2, 10
             else:
                 d1, b1, d2, b2 = 2, 10, 3, 8
         else:
-            if (g & 1) == 0:
+            if ((g // n_pairs) & 1) == 0:
                 d1, b1, d2, b2 = 2, 10, 1, 1
             else:
                 d1, b1, d2, b2 = 1, 1, 2, 10
 
         state = np.zeros(defs.STATE_LEN, dtype=np.int8)
         game_seed = int(erng.next_u64(s_rng) & np.uint64(0x7FFFFFFF))
-        est.new_game(state, game_seed)
+        est.new_game_armies(state, game_seed, a1, a2)
 
         alive = np.empty(defs.N_CELLS, dtype=np.int8)
         prebattle = np.empty((defs.N_CELLS, defs.CELL_BYTES), dtype=np.int8)
@@ -229,6 +234,10 @@ def _build_smoothed_targets(
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Warm-start Compact HexHybridNet (Checkpoint 0) from SearchBot")
     p.add_argument("--data-dir", type=str, default=str(PROJECT_ROOT / "data" / "warmstart_searchbot"))
+    p.add_argument("--shards-dir", type=str, default="", help="Distill from self-play shards dir (iter_XXXX.npz) instead of SearchBot")
+    p.add_argument("--min-iter", type=int, default=0, help="Min shard iteration inclusive (with --shards-dir)")
+    p.add_argument("--max-iter", type=int, default=-1, help="Max shard iteration inclusive (-1 = all)")
+    p.add_argument("--strict-tiles-hash", action="store_true", help="Fail shard load if tiles_sha256 changed")
     p.add_argument("--run-dir", type=str, default=str(PROJECT_ROOT / "runs" / "warmstart_ckpt0_compact"))
     p.add_argument("--n-games", type=int, default=3000)
     p.add_argument("--seed", type=int, default=42)
@@ -242,15 +251,16 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--val-ratio", type=float, default=0.10)
     p.add_argument("--no-c6-aug", action="store_true")
 
-    # Compact ~600k defaults
-    p.add_argument("--d-model", type=int, default=96)
-    p.add_argument("--d-edge", type=int, default=36)
-    p.add_argument("--nhead", type=int, default=6)
-    p.add_argument("--num-layers", type=int, default=4)
-    p.add_argument("--dim-ff", type=int, default=192)
-    p.add_argument("--d-policy-pair", type=int, default=48)
-    p.add_argument("--dropout", type=float, default=0.05)
-    p.add_argument("--value-dropout", type=float, default=0.20)
+    # Architecture preset (individual flags override the chosen preset when explicitly set)
+    p.add_argument("--preset", type=str, default="medium", choices=tuple(MODEL_PRESETS))
+    p.add_argument("--d-model", type=int, default=None)
+    p.add_argument("--d-edge", type=int, default=None)
+    p.add_argument("--nhead", type=int, default=None)
+    p.add_argument("--num-layers", type=int, default=None)
+    p.add_argument("--dim-ff", type=int, default=None)
+    p.add_argument("--d-policy-pair", type=int, default=None)
+    p.add_argument("--dropout", type=float, default=None)
+    p.add_argument("--value-dropout", type=float, default=None)
     p.add_argument("--wdl-weight", type=float, default=0.70)
 
     p.add_argument("--arena-games", type=int, default=20)
@@ -288,21 +298,60 @@ def main() -> None:
             log(f"Device: {torch.cuda.get_device_name(0)} | AMP: {amp_dtype} | C6_aug={not args.no_c6_aug}")
         log("=" * 78)
 
-        states_np, actions_np, wdl_np, hq_np, data_meta = ensure_warmstart_dataset(
-            args.data_dir, n_games=args.n_games, seed=args.seed, force=args.force_datagen
-        )
+        use_shards_mode = bool(args.shards_dir)
+        if use_shards_mode:
+            sh_arrs, data_meta, sh_warns = load_shards_concat(
+                args.shards_dir,
+                min_iter=args.min_iter,
+                max_iter=args.max_iter if args.max_iter >= 0 else None,
+                strict_tiles_hash=args.strict_tiles_hash,
+            )
+            for sw in sh_warns:
+                log(f"[shards][WARN] {sw}")
+            states_np = sh_arrs["states"]
+            policies_np = sh_arrs["policies"]
+            wdl_np = sh_arrs["wdl"]
+            hq_np = sh_arrs["hq_hp"]
+            pol_mask_np = sh_arrs["policy_mask"]
+            actions_np = None
+            log(
+                f"[shards] Loaded {data_meta['n_shards']} shards (iter {data_meta['iter_min']}..{data_meta['iter_max']}) -> "
+                f"{data_meta['n_samples']:,} samples ({data_meta['n_policy_samples']:,} policy-labeled)"
+            )
+        else:
+            states_np, actions_np, wdl_np, hq_np, data_meta = ensure_warmstart_dataset(
+                args.data_dir, n_games=args.n_games, seed=args.seed, force=args.force_datagen
+            )
+            policies_np = None
+            pol_mask_np = None
 
         n_total = len(states_np)
         split_idx = int((1.0 - args.val_ratio) * n_total)
 
         tr_states = states_np[:split_idx]
-        tr_actions = actions_np[:split_idx]
         tr_wdl = wdl_np[:split_idx]
         tr_hq = hq_np[:split_idx]
+        if use_shards_mode:
+            tr_policies = policies_np[:split_idx]
+            tr_pol_mask = pol_mask_np[:split_idx]
+            tr_legal_masks = encode_full.legal_policy_masks_batch(tr_states)
+            tr_actions = None
+        else:
+            tr_actions = actions_np[:split_idx]
+            tr_policies = tr_pol_mask = tr_legal_masks = None
 
         # Pre-encode validation set once onto GPU
         va_encoded = encode_full.encode_states(states_np[split_idx:])
         va_masks = encode_full.legal_policy_masks_batch(states_np[split_idx:])
+        if use_shards_mode:
+            va_pol_t = torch.from_numpy(np.ascontiguousarray(policies_np[split_idx:])).to(device)
+            va_pm_t = torch.from_numpy(np.ascontiguousarray(pol_mask_np[split_idx:])).to(device)
+            va_act_t = va_pol_t.argmax(dim=-1)
+        else:
+            va_pol_t = None
+            va_pm_t = None
+            va_act_t = torch.from_numpy(np.ascontiguousarray(actions_np[split_idx:].astype(np.int64))).to(device)
+
         val_tensors = (
             torch.from_numpy(np.ascontiguousarray(va_encoded.board_feats)).to(device),
             torch.from_numpy(np.ascontiguousarray(va_encoded.my_hand_feats)).to(device),
@@ -312,13 +361,14 @@ def main() -> None:
             torch.from_numpy(np.ascontiguousarray(va_encoded.deck_stats)).to(device),
             torch.from_numpy(np.ascontiguousarray(va_encoded.global_feats)).to(device),
             torch.from_numpy(np.ascontiguousarray(va_masks)).to(device),
-            torch.from_numpy(np.ascontiguousarray(actions_np[split_idx:].astype(np.int64))).to(device),
+            va_act_t,
             torch.from_numpy(np.ascontiguousarray(wdl_np[split_idx:].astype(np.int64))).to(device),
             torch.from_numpy(np.ascontiguousarray(hq_np[split_idx:])).to(device),
         )
-        log(f"[data] train={split_idx:,}, val={n_total - split_idx:,}")
+        log(f"[data] mode={'shards_distill' if use_shards_mode else 'searchbot'} | train={split_idx:,}, val={n_total - split_idx:,}")
 
-        model_config = {
+        model_config = get_model_preset(args.preset)
+        overrides = {
             "d_model": args.d_model,
             "d_edge": args.d_edge,
             "nhead": args.nhead,
@@ -328,9 +378,12 @@ def main() -> None:
             "dropout": args.dropout,
             "value_dropout": args.value_dropout,
         }
+        for k, v in overrides.items():
+            if v is not None:
+                model_config[k] = v
         model = HexHybridNet(**model_config).to(device)
         n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-        log(f"[model] HexHybridNet trainable parameters: {n_params:,}")
+        log(f"[model] HexHybridNet preset={args.preset} | config={model_config} | params={n_params:,}")
 
         optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -347,21 +400,22 @@ def main() -> None:
         best_val_loss = float("inf")
         ckpt_path = run_dir / "checkpoint_0.pt"
 
-        # Reusable buffers for on-the-fly C6 rotation each epoch (~0.2s per 200k states!)
-        rot_states = np.empty_like(tr_states)
-        rot_actions = np.empty(split_idx, dtype=np.int64)
-        rot_masks = np.empty((split_idx, encode_full.POLICY_SIZE), dtype=np.bool_)
+        # Reusable buffers for SearchBot on-the-fly C6 rotation each epoch
+        if not use_shards_mode:
+            rot_states = np.empty_like(tr_states)
+            rot_actions = np.empty(split_idx, dtype=np.int64)
+            rot_masks = np.empty((split_idx, encode_full.POLICY_SIZE), dtype=np.bool_)
 
         for epoch in range(1, args.epochs + 1):
             t0 = time.perf_counter()
 
-            # Apply fresh random C6 rotation to all training samples once per epoch
-            if not args.no_c6_aug:
-                rot_steps = rng.integers(0, defs.N_ROTS, size=split_idx, dtype=np.int8)
-            else:
-                rot_steps = np.zeros(split_idx, dtype=np.int8)
-            _augment_supervised_c6_jit(tr_states, tr_actions, rot_steps, rot_states, rot_actions, rot_masks)
-            tr_enc = encode_full.encode_states(rot_states)
+            if not use_shards_mode:
+                if not args.no_c6_aug:
+                    rot_steps = rng.integers(0, defs.N_ROTS, size=split_idx, dtype=np.int8)
+                else:
+                    rot_steps = np.zeros(split_idx, dtype=np.int8)
+                _augment_supervised_c6_jit(tr_states, tr_actions, rot_steps, rot_states, rot_actions, rot_masks)
+                tr_enc = encode_full.encode_states(rot_states)
 
             perm = rng.permutation(split_idx)
             model.train()
@@ -370,25 +424,41 @@ def main() -> None:
 
             for start in range(0, split_idx, args.batch_size):
                 idx = perm[start: start + args.batch_size]
-                bf = torch.from_numpy(tr_enc.board_feats[idx]).to(device, non_blocking=True)
-                mhf = torch.from_numpy(tr_enc.my_hand_feats[idx]).to(device, non_blocking=True)
-                mhm = torch.from_numpy(tr_enc.my_hand_mask[idx]).to(device, non_blocking=True)
-                ohf = torch.from_numpy(tr_enc.opp_hand_feats[idx]).to(device, non_blocking=True)
-                ohm = torch.from_numpy(tr_enc.opp_hand_mask[idx]).to(device, non_blocking=True)
-                ds = torch.from_numpy(tr_enc.deck_stats[idx]).to(device, non_blocking=True)
-                gf = torch.from_numpy(tr_enc.global_feats[idx]).to(device, non_blocking=True)
-                lm = torch.from_numpy(rot_masks[idx]).to(device, non_blocking=True)
-                act_i = torch.from_numpy(rot_actions[idx]).to(device, non_blocking=True)
-                wdl_t = torch.from_numpy(tr_wdl[idx].astype(np.int64)).to(device, non_blocking=True)
-                hq_t = torch.from_numpy(tr_hq[idx]).to(device, non_blocking=True)
-
-                target_pol = _build_smoothed_targets(act_i, lm, args.label_smoothing)
+                if use_shards_mode:
+                    st_b = tr_states[idx]
+                    pol_b = tr_policies[idx]
+                    lm_b = tr_legal_masks[idx]
+                    if not args.no_c6_aug:
+                        st_b, pol_b, lm_b = encode_full.augment_batch_c6(st_b, pol_b, lm_b, rng)
+                    enc_b = encode_full.encode_states(st_b)
+                    target_pol = torch.from_numpy(pol_b).to(device, non_blocking=True)
+                    lm = torch.from_numpy(lm_b).to(device, non_blocking=True)
+                    pm_t = torch.from_numpy(tr_pol_mask[idx]).to(device, non_blocking=True)
+                    wdl_t = torch.from_numpy(tr_wdl[idx].astype(np.int64)).to(device, non_blocking=True)
+                    hq_t = torch.from_numpy(tr_hq[idx]).to(device, non_blocking=True)
+                else:
+                    bf = torch.from_numpy(tr_enc.board_feats[idx]).to(device, non_blocking=True)
+                    mhf = torch.from_numpy(tr_enc.my_hand_feats[idx]).to(device, non_blocking=True)
+                    mhm = torch.from_numpy(tr_enc.my_hand_mask[idx]).to(device, non_blocking=True)
+                    ohf = torch.from_numpy(tr_enc.opp_hand_feats[idx]).to(device, non_blocking=True)
+                    ohm = torch.from_numpy(tr_enc.opp_hand_mask[idx]).to(device, non_blocking=True)
+                    ds = torch.from_numpy(tr_enc.deck_stats[idx]).to(device, non_blocking=True)
+                    gf = torch.from_numpy(tr_enc.global_feats[idx]).to(device, non_blocking=True)
+                    lm = torch.from_numpy(rot_masks[idx]).to(device, non_blocking=True)
+                    act_i = torch.from_numpy(rot_actions[idx]).to(device, non_blocking=True)
+                    wdl_t = torch.from_numpy(tr_wdl[idx].astype(np.int64)).to(device, non_blocking=True)
+                    hq_t = torch.from_numpy(tr_hq[idx]).to(device, non_blocking=True)
+                    target_pol = _build_smoothed_targets(act_i, lm, args.label_smoothing)
+                    pm_t = None
 
                 optimizer.zero_grad(set_to_none=True)
                 with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                    out = model(bf, mhf, mhm, ohf, ohm, ds, gf)
+                    if use_shards_mode:
+                        out = model.forward_encoded(enc_b, device)
+                    else:
+                        out = model(bf, mhf, mhm, ohf, ohm, ds, gf)
                     loss, _ = compute_az_loss(
-                        out, target_pol, wdl_t, hq_t, legal_mask=lm, value_weight=args.wdl_weight
+                        out, target_pol, wdl_t, hq_t, legal_mask=lm, policy_mask=pm_t, value_weight=args.wdl_weight
                     )
 
                 if scaler is not None:
@@ -409,7 +479,7 @@ def main() -> None:
             n_va = val_tensors[0].shape[0]
             va_bs = 1024
             va_loss = va_pol = va_wdl = va_hq = 0.0
-            top1_correct = wdl_correct = 0
+            top1_correct = top1_total = wdl_correct = 0
             va_batches = 0
             with torch.inference_mode():
                 for start in range(0, n_va, va_bs):
@@ -417,11 +487,16 @@ def main() -> None:
                     bf, mhf, mhm, ohf, ohm, ds, gf, lm, act_i, wdl_t, hq_t = (
                         t[start:end] for t in val_tensors
                     )
-                    target_pol = _build_smoothed_targets(act_i, lm, args.label_smoothing)
+                    if use_shards_mode:
+                        target_pol = va_pol_t[start:end]
+                        pm_va = va_pm_t[start:end]
+                    else:
+                        target_pol = _build_smoothed_targets(act_i, lm, args.label_smoothing)
+                        pm_va = None
                     with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                         out = model(bf, mhf, mhm, ohf, ohm, ds, gf)
                         _, m = compute_az_loss(
-                            out, target_pol, wdl_t, hq_t, legal_mask=lm, value_weight=args.wdl_weight
+                            out, target_pol, wdl_t, hq_t, legal_mask=lm, policy_mask=pm_va, value_weight=args.wdl_weight
                         )
                     va_loss += m["loss"]
                     va_pol += m["policy_loss"]
@@ -430,7 +505,13 @@ def main() -> None:
                     va_batches += 1
 
                     masked_logits = out.policy_logits.float().masked_fill(~lm, -1e9)
-                    top1_correct += int((masked_logits.argmax(dim=-1) == act_i).sum().item())
+                    if use_shards_mode:
+                        has_p = pm_va > 0.5
+                        top1_correct += int(((masked_logits.argmax(dim=-1) == act_i) & has_p).sum().item())
+                        top1_total += int(has_p.sum().item())
+                    else:
+                        top1_correct += int((masked_logits.argmax(dim=-1) == act_i).sum().item())
+                        top1_total += int(end - start)
                     wdl_correct += int((out.wdl_logits.argmax(dim=-1) == wdl_t).sum().item())
 
             tr_loss = float(tr_loss_t.item()) / n_batches
@@ -438,7 +519,8 @@ def main() -> None:
             va_pol /= va_batches
             va_wdl /= va_batches
             va_hq /= va_batches
-            top1_acc = 100.0 * top1_correct / n_va
+            top1_acc = 100.0 * top1_correct / max(1, top1_total)
+            wdl_acc = 100.0 * wdl_correct / n_va
             wdl_acc = 100.0 * wdl_correct / n_va
             dt = time.perf_counter() - t0
 
@@ -452,7 +534,7 @@ def main() -> None:
                         "model_config": model_config,
                         "engine_meta": engine_metadata(),
                         "iteration": 0,
-                        "source": "warmstart_searchbot_c6",
+                        "source": "warmstart_shards_distill_c6" if use_shards_mode else "warmstart_searchbot_c6",
                         "val_loss": va_loss,
                         "val_top1_acc": top1_acc,
                         "val_wdl_acc": wdl_acc,

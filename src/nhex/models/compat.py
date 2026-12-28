@@ -35,6 +35,8 @@ def compute_tiles_sha256() -> str:
         tiles.CATEGORY,
         tiles.TOKEN_KIND,
         tiles.IS_MOBILE,
+        tiles.IS_CLOWN,
+        tiles.IS_RECON,
         tiles.INIT_MASK,
         tiles.ATTACK_ROT,
         tiles.RANGED_ROT,
@@ -47,6 +49,9 @@ def compute_tiles_sha256() -> str:
         tiles.MOD_TRANSPORT_ROT,
         tiles.MOD_MEDIC_ROT,
         tiles.MOD_QM_ROT,
+        tiles.MOD_EXTRA_ACT_ROT,
+        tiles.MOD_ENEMY_INIT_ROT,
+        tiles.MOD_SCOPER_ROT,
         tiles.ARMY_HQ,
         tiles.ARMY_DECK_COUNTS,
     ):
@@ -146,10 +151,11 @@ def inspect_checkpoint(path: str | Path) -> CheckpointReport:
         tiles_hash_match = False
         warnings.append("brak engine_meta (starszy format checkpointu)")
 
-    # 2. Direct tensor-shape inspection (catches legacy v2 checkpoints even without engine_meta)
-    w_tile = sd.get("tile_embedding.weight")
+    # 2. Direct tensor-shape inspection (catches legacy checkpoints even without engine_meta)
+    arch_ver = int(cfg.get("arch_version", 2 if "tile_embedding.0.weight" in sd else 1))
+    w_tile = sd.get("tile_embedding.0.weight") if arch_ver >= 2 else sd.get("tile_embedding.weight")
     if w_tile is None:
-        errors.append("brak wagi 'tile_embedding.weight'")
+        errors.append("brak wagi 'tile_embedding'")
     elif int(w_tile.shape[1]) != cur["tile_feat_dim"]:
         errors.append(
             f"TILE_FEAT_DIM w wagach={int(w_tile.shape[1])} != silnik={cur['tile_feat_dim']}"
@@ -163,7 +169,8 @@ def inspect_checkpoint(path: str | Path) -> CheckpointReport:
             f"GLOBAL_FEAT_DIM w wagach={int(w_glob.shape[1])} != silnik={cur['global_feat_dim']}"
         )
 
-    if "cell_head.0.weight" not in sd or "move_head.0.weight" not in sd:
+    has_move = ("move_rot_head.0.weight" in sd) if arch_ver >= 2 else ("move_head.0.weight" in sd)
+    if "cell_head.0.weight" not in sd or not has_move:
         errors.append(
             f"brak nowych głowic cell_head/move_head (stara polityka != POLICY_SIZE={cur['policy_size']})"
         )
@@ -180,7 +187,8 @@ def inspect_checkpoint(path: str | Path) -> CheckpointReport:
                 dim_feedforward=cfg.get("dim_feedforward", 192),
                 d_policy_pair=cfg.get("d_policy_pair", 48),
                 dropout=cfg.get("dropout", 0.05),
-                value_dropout=cfg.get("value_dropout", 0.10),
+                value_dropout=cfg.get("value_dropout", 0.25 if arch_ver >= 2 else 0.10),
+                arch_version=arch_ver,
             )
             dummy.load_state_dict(sd, strict=True)
             n_params = sum(t.numel() for t in dummy.parameters())

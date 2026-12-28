@@ -35,6 +35,8 @@ def load_hex_hybrid_checkpoint(
     dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
     ckpt = torch.load(path, map_location=dev, weights_only=False)
     cfg = ckpt.get("model_config", {})
+    sd = ckpt["model_state_dict"]
+    arch_ver = int(cfg.get("arch_version", 2 if "tile_embedding.0.weight" in sd else 1))
     model = HexHybridNet(
         d_model=cfg.get("d_model", 96),
         d_edge=cfg.get("d_edge", 36),
@@ -43,9 +45,10 @@ def load_hex_hybrid_checkpoint(
         dim_feedforward=cfg.get("dim_feedforward", 192),
         d_policy_pair=cfg.get("d_policy_pair", 48),
         dropout=cfg.get("dropout", 0.05),
-        value_dropout=cfg.get("value_dropout", 0.10),
+        value_dropout=cfg.get("value_dropout", 0.25 if arch_ver >= 2 else 0.10),
+        arch_version=arch_ver,
     ).to(dev)
-    model.load_state_dict(ckpt["model_state_dict"])
+    model.load_state_dict(sd)
     model.eval()
     return model, ckpt
 

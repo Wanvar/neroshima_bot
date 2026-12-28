@@ -81,13 +81,35 @@ def _set_hand(g: Game, player: int, tile_names: list[str]):
 
 
 def test_1_armies_and_decks():
-    for aid in (defs.ARMY_HEGEMONY, defs.ARMY_BORGO):
+    for aid in (defs.ARMY_HEGEMONY, defs.ARMY_BORGO, defs.ARMY_MOLOCH, defs.ARMY_OUTPOST):
         assert int(ARMY_DECK_COUNTS[aid].sum()) == 34, ARMY_NAMES[aid]
     assert ROT_PERIOD[TILE_ID["heg_hq"]] == 1
     assert ROT_PERIOD[TILE_ID["bor_hq"]] == 1
+    assert ROT_PERIOD[TILE_ID["mol_hq"]] == 1
+    assert ROT_PERIOD[TILE_ID["out_hq"]] == 1
     assert ROT_PERIOD[TILE_ID["heg_transport"]] == 1
     assert ROT_PERIOD[TILE_ID["heg_officer_1"]] == 6
-    print("[PASS] 1. Armies & 35-tile decks (Hegemony & Borgo)")
+    assert ROT_PERIOD[TILE_ID["mol_hunter_killer"]] == 3
+    assert ROT_PERIOD[TILE_ID["out_saboteur"]] == 1
+    assert ROT_PERIOD[TILE_ID["out_recon_center"]] == 1
+    assert ROT_PERIOD[TILE_ID["out_officer"]] == 1
+    assert ROT_PERIOD[TILE_ID["out_scoper"]] == 1
+    print("[PASS] 1. All 4 base armies & 35-tile decks (Hegemony, Borgo, Moloch, Outpost)")
+
+
+def _run_mods(cells):
+    is_net = np.empty(19, dtype=np.int8)
+    bm = np.empty(19, dtype=np.int8)
+    br = np.empty(19, dtype=np.int8)
+    bi = np.empty(19, dtype=np.int8)
+    ht = np.empty(19, dtype=np.int8)
+    hm = np.empty(19, dtype=np.int8)
+    hq = np.empty(19, dtype=np.int8)
+    ea = np.empty(19, dtype=np.int8)
+    mo = np.empty(19, dtype=np.int8)
+    hr = np.empty(3, dtype=np.int8)
+    battle.compute_board_modifiers(cells, is_net, bm, br, bi, ht, hm, hq, ea, mo, hr)
+    return is_net, bm, br, bi, ht, hm, hq, ea, mo, hr
 
 
 def test_2_nets_chains_and_mutual():
@@ -98,24 +120,17 @@ def test_2_nets_chains_and_mutual():
     _put(g, 4, "heg_net_fighter", defs.OWNER_P2, rot=0)
     _put(g, 0, "heg_ganger", defs.OWNER_P1, rot=3)
 
-    is_net = np.empty(19, dtype=np.int8)
-    bm = np.empty(19, dtype=np.int8)
-    br = np.empty(19, dtype=np.int8)
-    bi = np.empty(19, dtype=np.int8)
-    ht = np.empty(19, dtype=np.int8)
-    hm = np.empty(19, dtype=np.int8)
-    hq = np.empty(19, dtype=np.int8)
-    battle.compute_board_modifiers(g.cells, is_net, bm, br, bi, ht, hm, hq)
+    is_net, *_ = _run_mods(g.cells)
     assert is_net[9] == 0 and is_net[4] == 1 and is_net[0] == 0, f"Chain failed: {is_net[[9,4,0]]}"
 
     # Mutual net (NH 3.0 p. 12): P2 @ 4 aims d3->9 (rot=3) while P1 @ 9 aims d0->4 -> CANCEL (both FREE!)
     _put(g, 4, "heg_net_fighter", defs.OWNER_P2, rot=3)
-    battle.compute_board_modifiers(g.cells, is_net, bm, br, bi, ht, hm, hq)
+    is_net, *_ = _run_mods(g.cells)
     assert is_net[9] == 0 and is_net[4] == 0, f"Mutual net cancel failed: {is_net[[9,4]]}"
 
     # External netter breaks mutual pair: P1 @ 0 (d3->4) nets P2 @ 4, so P2 @ 4 is netted and P1 @ 9 is FREE!
     _put(g, 0, "heg_net_fighter", defs.OWNER_P1, rot=3)
-    battle.compute_board_modifiers(g.cells, is_net, bm, br, bi, ht, hm, hq)
+    is_net, *_ = _run_mods(g.cells)
     assert is_net[0] == 0 and is_net[4] == 1 and is_net[9] == 0, f"External+mutual failed: {is_net[[0,4,9]]}"
     print("[PASS] 2. Net chains (A->B->C frees C), mutual cancel (A<->B frees both) & external override")
 
@@ -123,20 +138,13 @@ def test_2_nets_chains_and_mutual():
 def test_3_modules_shield_ranged_passthrough_universal_soldier():
     g = _make_play_state()
     _put(g, 18, "heg_hq", defs.OWNER_P1, rot=0)          # +1 melee to 14
-    _put(g, 16, "heg_officer_2", defs.OWNER_P1, rot=1)   # d0=11, d1=14, d2=18 -> rot1 connects d0,d1,d2 -> wait _F3 is d5,d0,d1 -> rot1 gives d0,d1,d2 -> d1=14!
+    _put(g, 16, "heg_officer_2", defs.OWNER_P1, rot=1)   # _F3 rot1 connects d0(11), d1(14), d2(18)!
     _put(g, 14, "heg_ganger", defs.OWNER_P1, rot=0)      # init 3, base melee d0=1 -> +2 = 3 dmg to cell 9!
     _put(g, 9, "bor_super_mutant", defs.OWNER_P2, rot=3) # 2 HP, shield on d2,d3,d4 (facing south d3 -> 14!)
     _put(g, 5, "bor_hq", defs.OWNER_P2, rot=0)
 
     # Check modifiers: cell 14 gets +2 melee (HQ + Officer II), HQ @ 18 gets +1 melee from Officer II (NH 3.0 p. 10: modules buff HQ!)
-    is_net = np.empty(19, dtype=np.int8)
-    bm = np.empty(19, dtype=np.int8)
-    br = np.empty(19, dtype=np.int8)
-    bi = np.empty(19, dtype=np.int8)
-    ht = np.empty(19, dtype=np.int8)
-    hm = np.empty(19, dtype=np.int8)
-    hq = np.empty(19, dtype=np.int8)
-    battle.compute_board_modifiers(g.cells, is_net, bm, br, bi, ht, hm, hq)
+    _, bm, *_ = _run_mods(g.cells)
     assert bm[14] == 2 and bm[18] == 1, f"Buffs wrong: bm14={bm[14]}, bm18={bm[18]}"
 
     # Test ranged passthrough + shield blocking 1 ranged dmg:
@@ -313,13 +321,13 @@ def test_6_encoder_buffs_net_leak_and_c6_symmetry():
     dlog = np.empty((0, defs.LOG_COLS), dtype=np.int16)
     abuf = np.empty((defs.MAX_LEGAL_ACTIONS, defs.ACTION_LEN), dtype=np.int8)
 
-    for seed in range(1, 31):
+    for seed in range(1, 61):
         st = np.zeros(defs.STATE_LEN, dtype=np.int8)
         est.new_game(st, seed)
         steps = 0
-        while st[defs.META_DONE] == 0 and steps < 600:
+        while st[defs.META_DONE] == 0 and steps < 700:
             stages_seen.add(int(st[defs.META_STAGE]))
-            if len(states) < 250 or int(st[defs.META_STAGE]) >= 2:
+            if len(states) < 350 or int(st[defs.META_STAGE]) >= 2:
                 states.append(st.copy())
             n = int(rules.legal_actions(st, abuf))
             assert n > 0, f"Dead state with 0 legal actions! stage={st[defs.META_STAGE]}"
@@ -327,9 +335,9 @@ def test_6_encoder_buffs_net_leak_and_c6_symmetry():
             assert int(rules.check_action(st, act)) == rules.ERR_OK
             rules.step_action(st, act, alive, pre, dlog, 0)
             steps += 1
-        assert st[defs.META_DONE] != 0, f"Random game {seed} did not terminate in 600 steps!"
+        assert st[defs.META_DONE] != 0, f"Random game {seed} did not terminate in 700 steps!"
 
-    states_arr = np.stack(states[:300], axis=0)
+    states_arr = np.stack(states[:400], axis=0)
 
     # Hidden-pile permutation invariance
     perm = states_arr.copy()
@@ -636,6 +644,184 @@ def test_10_official_nh30_rules():
     print("[PASS] 10. All 11 official NH 3.0 rules (Push HQ/Mod/Net, Move HQ, HQ!=HQ, BoardFull end, Medic, Sytuacja 1, VolDiscard, Gladiator Shield)")
 
 
+def test_11_moloch_bomb_clown_gauss_mother():
+    # A. Moloch Bomb / Air Strike (NH 3.0 p. 11, 16):
+    #    * Legal ONLY on the 7 inner hexes (can be empty!)
+    #    * Deals 1 dmg to center + 6 neighbors (friendly & enemy), NEVER hits HQs
+    #    * Medic INSIDE blast dies & cannot save; Medic OUTSIDE blast saves connected unit inside!
+    #    * Does NOT end player's turn!
+    g = _make_play_state(army1=defs.ARMY_MOLOCH, army2=defs.ARMY_BORGO)
+    _put(g, 4, "mol_hq", defs.OWNER_P1)               # inside blast of center 9 -> MUST take 0 dmg!
+    _put(g, 14, "bor_hq", defs.OWNER_P2)              # inside blast of center 9 -> MUST take 0 dmg!
+    _put(g, 6, "mol_hybrid", defs.OWNER_P1)           # friendly 1-HP inside blast -> dies!
+    _put(g, 7, "bor_mutant", defs.OWNER_P2)           # enemy 1-HP inside blast, protected by Medic @ 2 (OUTSIDE blast!)
+    _put(g, 11, "bor_mutant", defs.OWNER_P2)          # enemy 1-HP inside blast, next to Medic @ 12 (INSIDE blast!)
+    _put(g, 12, "bor_medic", defs.OWNER_P2, rot=0)    # INSIDE blast of 9 -> dies simultaneously, cannot save 11!
+    for d in range(6):
+        if int(board.NEIGHBORS[2, d]) == 7:
+            _put(g, 2, "bor_medic", defs.OWNER_P2, rot=d)  # OUTSIDE blast -> MUST save Mutant @ 7!
+            break
+    # Note cell 9 itself is EMPTY! Bomb can target empty inner hex 9!
+    _set_hand(g, defs.OWNER_P1, ["bomb", "mol_hybrid"])
+    g.step(token_action(0))
+    assert g.stage == defs.STAGE_SELECT_TARGET
+    bomb_tgts = sorted([int(a[defs.ACT_CELL]) for a in g.legal_actions()])
+    assert bomb_tgts == [4, 6, 7, 9, 11, 12, 14], f"Bomb must target ONLY 7 inner hexes, got {bomb_tgts}"
+    g.step(cell_action(9))  # drop Bomb on empty center 9!
+    assert g.hq_hp(1) == 20 and g.hq_hp(2) == 20, f"Bomb damaged HQ! P1={g.hq_hp(1)}, P2={g.hq_hp(2)}"
+    assert g.cells[6, defs.COL_TYPE] == defs.T_NONE, "Friendly unit inside blast must die!"
+    assert g.cells[12, defs.COL_TYPE] == defs.T_NONE, "Medic inside blast must die!"
+    assert g.cells[11, defs.COL_TYPE] == defs.T_NONE, "Dying Medic inside blast must NOT save 11!"
+    assert g.cells[2, defs.COL_TYPE] == defs.T_NONE, "Outside Medic @ 2 must sacrifice itself!"
+    assert g.cells[7, defs.COL_TYPE] == TILE_ID["bor_mutant"], "Outside Medic @ 2 MUST save Mutant @ 7!"
+    assert g.current_player == defs.OWNER_P1 and g.stage == defs.STAGE_PLACE, "Bomb must NOT end turn!"
+
+    # B. Moloch Clown Explosion vs Normal Attack (NH 3.0 p. 9, 16)
+    g_cl = _make_play_state(army1=defs.ARMY_MOLOCH, army2=defs.ARMY_BORGO)
+    _put(g_cl, 4, "mol_hq", defs.OWNER_P1)              # adjacent to Clown @ 9 -> takes 1 dmg on explode!
+    _put(g_cl, 14, "bor_hq", defs.OWNER_P2)             # adjacent to Clown @ 9 -> takes 1 dmg on explode!
+    _put(g_cl, 9, "mol_clown", defs.OWNER_P1, rot=0)    # init 2, melee d0(4), d1(7)
+    # P2 Super Mutant @ 12 (d2 from 9; NOT adjacent to P1 HQ @ 4): shield on d4,d5,d0 faces Clown @ 9 (d5->9)!
+    _put(g_cl, 12, "bor_super_mutant", defs.OWNER_P2, rot=5)
+    # Connect P1 Medic @ 11 to Clown @ 9 (d1 -> 9) -> Clown CANNOT be saved by Medic when exploding!
+    for d in range(6):
+        if int(board.NEIGHBORS[11, d]) == 9:
+            _put(g_cl, 11, "mol_medic", defs.OWNER_P1, rot=d)
+            break
+    _set_hand(g_cl, defs.OWNER_P1, ["battle"])
+
+    # Branch 1: Clown chooses EXPLODE (ACT_SELECT(9))!
+    g_exp = g_cl.copy()
+    g_exp.step(token_action(0))
+    assert g_exp.stage == defs.STAGE_CLOWN_CHOICE and g_exp.current_player == defs.OWNER_P1
+    # Verify C6 rotation preserves STAGE_CLOWN_CHOICE cleanly!
+    abuf = np.empty((defs.MAX_LEGAL_ACTIONS, defs.ACTION_LEN), dtype=np.int8)
+    m0 = np.empty(encode_full.POLICY_SIZE, dtype=np.bool_)
+    rm = np.empty(encode_full.POLICY_SIZE, dtype=np.bool_)
+    tm = np.empty(encode_full.POLICY_SIZE, dtype=np.bool_)
+    p0 = np.zeros(encode_full.POLICY_SIZE, dtype=np.float32)
+    rp = np.zeros(encode_full.POLICY_SIZE, dtype=np.float32)
+    s_rot = np.empty(defs.STATE_LEN, dtype=np.int8)
+    encode_full.legal_policy_mask(g_exp.state, abuf, m0)
+    encode_full.rotate_state_c6(g_exp.state, 2, s_rot)
+    encode_full.rotate_policy_and_mask_c6(g_exp.state, p0, m0, 2, rp, rm)
+    encode_full.legal_policy_mask(s_rot, abuf, tm)
+    assert np.array_equal(rm, tm), "C6 failed at STAGE_CLOWN_CHOICE!"
+
+    g_exp.step(cell_action(9))  # EXPLODE!
+    # Clown MUST be discarded (NOT saved by Medic @ 11!), Medic @ 11 itself died from blast (adjacent to 9!),
+    # BOTH HQs took 1 dmg (P1 HQ=19, P2 HQ=19), and Shielded Super Mutant @ 12 took 1 dmg (ignores Armor)!
+    assert g_exp.cells[9, defs.COL_TYPE] == defs.T_NONE, "Exploding Clown must be discarded!"
+    assert g_exp.cells[11, defs.COL_TYPE] == defs.T_NONE, "Medic adjacent to exploding Clown must die!"
+    assert g_exp.hq_hp(1) == 19 and g_exp.hq_hp(2) == 19, f"Explosion must hit both HQs! {g_exp.hq_hp(1)} vs {g_exp.hq_hp(2)}"
+    assert g_exp.cells[12, defs.COL_TYPE] == TILE_ID["bor_super_mutant"] and g_exp.cells[12, defs.COL_DMG] == 1, (
+        f"Explosion must ignore Shield! type={g_exp.cells[12, defs.COL_TYPE]}, dmg={g_exp.cells[12, defs.COL_DMG]}"
+    )
+
+    # Branch 2: Clown chooses NORMAL ATTACK (ACT_END) -> Clown survives, HQs untouched (20 vs 20), Super Mutant @ 12 untouched!
+    g_nrm = g_cl.copy()
+    g_nrm.step(token_action(0))
+    assert g_nrm.stage == defs.STAGE_CLOWN_CHOICE
+    g_nrm.step(end_action())
+    assert g_nrm.cells[9, defs.COL_TYPE] == TILE_ID["mol_clown"], "Normal Clown must stay on board!"
+    assert g_nrm.hq_hp(1) == 20 and g_nrm.hq_hp(2) == 20, "Normal Clown must not hit friendly/enemy HQs!"
+    assert g_nrm.cells[12, defs.COL_DMG] == 0
+
+    # C. Gauss Cannon (NH 3.0 p. 9, 16): ignores +ranged buffs; Armor blocks 1 dmg, ray STILL continues!
+    g_gs = _make_play_state(army1=defs.ARMY_MOLOCH, army2=defs.ARMY_BORGO)
+    _put(g_gs, 18, "mol_hq", defs.OWNER_P1)              # +1 ranged aura onto cell 14 (MUST NOT buff Gauss!)
+    _put(g_gs, 0, "bor_hq", defs.OWNER_P2)               # at end of ray 14->9->4->0!
+    _put(g_gs, 14, "mol_gauss_cannon", defs.OWNER_P1, rot=0)  # init 1, piercing d0: 14 -> 9 -> 4 -> 0
+    _put(g_gs, 9, "mol_blocker", defs.OWNER_P2, rot=3)        # Shield facing d3 (south, no attack) -> blocks Gauss 1 -> 0 dmg!
+    _put(g_gs, 4, "bor_mutant", defs.OWNER_P2, rot=0)         # Behind shielded Blocker -> STILL HIT & KILLED!
+    _set_hand(g_gs, defs.OWNER_P1, ["battle"])
+    g_gs.step(token_action(0))
+    assert g_gs.cells[9, defs.COL_DMG] == 0, f"Gauss must ignore +ranged and be blocked by Armor! dmg={g_gs.cells[9, defs.COL_DMG]}"
+    assert g_gs.cells[4, defs.COL_TYPE] == defs.T_NONE, "Gauss ray MUST continue past shielded unit and kill 4!"
+    assert g_gs.hq_hp(2) == 19, f"Gauss ray MUST also hit Borgo HQ @ 0! hp={g_gs.hq_hp(2)}"
+
+    # D. Mother Module + Stormtrooper (2,1 -> 2,1,0 = 3 attacks!)
+    g_mo = _make_play_state(army1=defs.ARMY_MOLOCH, army2=defs.ARMY_HEGEMONY)
+    _put(g_mo, 18, "mol_hq", defs.OWNER_P1)
+    _put(g_mo, 0, "heg_hq", defs.OWNER_P2)
+    _put(g_mo, 9, "mol_stormtrooper", defs.OWNER_P1, rot=0)  # inits (2,1), ranged d0 -> 0 (HQ)
+    _put(g_mo, 14, "mol_mother", defs.OWNER_P1, rot=0)       # d0 -> 9: adds init 0!
+    _set_hand(g_mo, defs.OWNER_P1, ["battle"])
+    g_mo.step(token_action(0))
+    assert g_mo.hq_hp(2) == 17, f"Stormtrooper + Mother must fire 3 times (init 2,1,0 -> 3 dmg)! hp={g_mo.hq_hp(2)}"
+    print("[PASS] 11. Moloch: Bomb (7-inner, no-HQ, inside/outside Medics), Clown (explode vs normal + C6), Gauss, Mother")
+
+
+def test_12_outpost_hq_saboteur_recon_scoper():
+    # A. Outpost HQ (+extra attack) + Saboteur (-1 enemy init)
+    g = _make_play_state(army1=defs.ARMY_OUTPOST, army2=defs.ARMY_HEGEMONY)
+    _put(g, 14, "out_hq", defs.OWNER_P1)                 # grants extra_act to 9!
+    _put(g, 0, "heg_hq", defs.OWNER_P2)                  # at end of ray 9 -> 4 -> 0 (no +init aura)
+    _put(g, 9, "out_commando", defs.OWNER_P1, rot=0)     # init 3 + Outpost HQ -> acts at 3 AND 2!
+    _put(g, 4, "heg_ganger", defs.OWNER_P2, rot=3)       # base init 3, melee d3->9
+    _put(g, 6, "out_saboteur", defs.OWNER_P1)            # adjacent to 4 -> slows Ganger 3 -> 2!
+    # Check modifiers: Ganger @ 4 has buff_i = -1 (eff init 2), so Commando @ 9 kills Ganger in init 3 BEFORE Ganger attacks!
+    _, _, _, bi, _, _, _, ea, _, _ = _run_mods(g.cells)
+    assert bi[4] == -1 and ea[9] == 1, f"Expected bi4=-1, ea9=1, got bi4={bi[4]}, ea9={ea[9]}"
+    _set_hand(g, defs.OWNER_P1, ["battle"])
+    g.step(token_action(0))
+    assert g.cells[4, defs.COL_TYPE] == defs.T_NONE, "Saboteur slowed Ganger to init 2 -> Commando kills it in init 3!"
+    assert g.cells[9, defs.COL_TYPE] == TILE_ID["out_commando"], "Commando @ 9 must survive and shoot HQ @ 0 in init 2!"
+    assert g.hq_hp(2) == 19, f"Commando extra shot in init 2 must hit Hegemony HQ! hp={g.hq_hp(2)}"
+
+    # B. Outpost Recon Center (2-hex movement through empty hex, cannot jump occupied)
+    g_rc = _make_play_state(army1=defs.ARMY_OUTPOST, army2=defs.ARMY_BORGO)
+    _put(g_rc, 18, "out_hq", defs.OWNER_P1)
+    _put(g_rc, 5, "bor_hq", defs.OWNER_P2)
+    _put(g_rc, 14, "out_runner", defs.OWNER_P1, rot=0)     # Mobility!
+    _put(g_rc, 0, "out_recon_center", defs.OWNER_P1)       # global 2-hex movement aura!
+    g_rc.step(cell_action(14))  # select Runner @ 14
+    dsts = {int(a[defs.ACT_CELL]) for a in g_rc.legal_actions()}
+    assert 4 in dsts, f"Recon Center must allow 2-hex move 14->9->4! dsts={sorted(dsts)}"
+    assert 0 not in dsts and 5 not in dsts  # occupied hexes excluded
+    # Verify blocked intermediate hex prevents jumping!
+    g_rc2 = g_rc.copy()
+    g_rc2.state[defs.META_STAGE] = defs.STAGE_PLACE
+    g_rc2.state[defs.META_SRC_CELL] = defs.ACT_NONE
+    # Surround cell 14 completely except cell 18 (HQ) -> wait: put allies on all neighbors of 14
+    for d in range(6):
+        nb = int(board.NEIGHBORS[14, d])
+        if nb >= 0 and g_rc2.cells[nb, defs.COL_TYPE] == defs.T_NONE:
+            _put(g_rc2, nb, "out_commando", defs.OWNER_P1)
+    g_rc2.step(cell_action(14))  # Runner can only rotate in place (cannot jump over occupied neighbors!)
+    dsts2 = {int(a[defs.ACT_CELL]) for a in g_rc2.legal_actions()}
+    assert dsts2 == {14}, f"Recon Center must NOT jump over occupied hexes! dsts={dsts2}"
+
+    # C. Outpost Scoper hijacks enemy Officer AND enemy Medic!
+    g_sc = _make_play_state(army1=defs.ARMY_OUTPOST, army2=defs.ARMY_BORGO)
+    _put(g_sc, 18, "out_hq", defs.OWNER_P1)
+    _put(g_sc, 0, "bor_hq", defs.OWNER_P2)
+    _put(g_sc, 9, "bor_officer", defs.OWNER_P2, rot=0)     # +1 melee to d5(6), d0(4), d1(7)
+    _put(g_sc, 4, "out_brawler", defs.OWNER_P1, rot=0)     # P1 unit at d0 of P2 Officer!
+    _put(g_sc, 7, "bor_mutant", defs.OWNER_P2, rot=0)      # P2 unit at d1 of P2 Officer!
+    _put(g_sc, 14, "out_scoper", defs.OWNER_P1)            # adjacent to P2 Officer @ 9 -> HIJACKS IT!
+    _, bm, _, _, _, _, _, _, mo, _ = _run_mods(g_sc.cells)
+    assert mo[9] == defs.OWNER_P1, f"Scoper must hijack P2 Officer @ 9! mo[9]={mo[9]}"
+    assert bm[4] == 1 and bm[7] == 0, f"Hijacked Officer must buff P1 Brawler(4) NOT P2 Mutant(7)! bm4={bm[4]}, bm7={bm[7]}"
+
+    # Scoper hijacks enemy Medic -> enemy Medic now saves OUTPOST's unit!
+    g_sm = _make_play_state(army1=defs.ARMY_OUTPOST, army2=defs.ARMY_BORGO)
+    _put(g_sm, 18, "out_hq", defs.OWNER_P1)
+    _put(g_sm, 5, "bor_hq", defs.OWNER_P2)                 # cell 5 (not adjacent to cell 4!)
+    _put(g_sm, 9, "bor_medic", defs.OWNER_P2, rot=0)       # connects d5(6), d0(4), d1(7)
+    _put(g_sm, 14, "out_scoper", defs.OWNER_P1)            # hijacks Borgo Medic @ 9 -> now serves P1!
+    _put(g_sm, 4, "out_commando", defs.OWNER_P1, rot=0)    # P1 unit at d0 of hijacked Medic!
+    for d in range(6):
+        if int(board.NEIGHBORS[2, d]) == 4:
+            _put(g_sm, 2, "bor_brawler", defs.OWNER_P2, rot=d)  # init 2 hits P1 Commando @ 4
+            break
+    _set_hand(g_sm, defs.OWNER_P1, ["battle"])
+    g_sm.step(token_action(0))
+    assert g_sm.cells[4, defs.COL_TYPE] == TILE_ID["out_commando"], "Scoper-hijacked Borgo Medic MUST save P1 Commando!"
+    assert g_sm.cells[9, defs.COL_TYPE] == defs.T_NONE, "Hijacked Borgo Medic must be sacrificed!"
+    print("[PASS] 12. Outpost: HQ extra_act, Saboteur (-1 init), Recon Center (2-hex move), Scoper (hijack Officer & Medic)")
+
+
 if __name__ == "__main__":
     test_1_armies_and_decks()
     test_2_nets_chains_and_mutual()
@@ -647,4 +833,6 @@ if __name__ == "__main__":
     test_8_mulligan_bad_draw()
     test_9_overtime_extra_battle()
     test_10_official_nh30_rules()
-    print("\nALL ENGINE V4 (OFFICIAL NEUROSHIMA HEX 3.0) TESTS PASSED!")
+    test_11_moloch_bomb_clown_gauss_mother()
+    test_12_outpost_hq_saboteur_recon_scoper()
+    print("\nALL ENGINE V5 (ALL 4 BASE NEUROSHIMA HEX 3.0 ARMIES) TESTS PASSED!")

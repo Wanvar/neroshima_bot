@@ -331,6 +331,10 @@ def _token_is_usable(state, cells, token_kind: int, player: int, is_netted) -> b
                 return True
         return False
 
+    if token_kind == defs.ATOK_BOMB:
+        # Per NH 3.0 p. 11, 16: Bomb can always be thrown onto any of the 7 inner hexes (even empty)
+        return True
+
     return False
 
 
@@ -365,7 +369,12 @@ def _has_any_stage_place_action(state) -> bool:
     has_tr = np.empty(defs.N_CELLS, dtype=np.int8)
     has_med = np.empty(defs.N_CELLS, dtype=np.int8)
     has_qm = np.empty(defs.N_CELLS, dtype=np.int8)
-    battle.compute_board_modifiers(cells, is_netted, buff_m, buff_r, buff_i, has_tr, has_med, has_qm)
+    extra_act = np.empty(defs.N_CELLS, dtype=np.int8)
+    mod_own = np.empty(defs.N_CELLS, dtype=np.int8)
+    has_recon = np.empty(3, dtype=np.int8)
+    battle.compute_board_modifiers(
+        cells, is_netted, buff_m, buff_r, buff_i, has_tr, has_med, has_qm, extra_act, mod_own, has_recon
+    )
 
     # Check board movements (Mobility / Transport)
     if state[defs.META_PHASE] != defs.PHASE_SETUP:
@@ -599,7 +608,12 @@ def legal_actions(state, actions_out) -> int:
     has_tr = np.empty(defs.N_CELLS, dtype=np.int8)
     has_med = np.empty(defs.N_CELLS, dtype=np.int8)
     has_qm = np.empty(defs.N_CELLS, dtype=np.int8)
-    battle.compute_board_modifiers(cells, is_netted, buff_m, buff_r, buff_i, has_tr, has_med, has_qm)
+    extra_act = np.empty(defs.N_CELLS, dtype=np.int8)
+    mod_own = np.empty(defs.N_CELLS, dtype=np.int8)
+    has_recon = np.empty(3, dtype=np.int8)
+    battle.compute_board_modifiers(
+        cells, is_netted, buff_m, buff_r, buff_i, has_tr, has_med, has_qm, extra_act, mod_own, has_recon
+    )
 
     # --- STAGE_PLACE ---
     if stage == defs.STAGE_PLACE:
@@ -675,6 +689,12 @@ def legal_actions(state, actions_out) -> int:
                         count = _emit(actions_out, count, cap, defs.ACT_SELECT, defs.ACT_NONE, nb, defs.ACT_NONE)
                         if count < 0:
                             return -1
+        elif atok == defs.ATOK_BOMB:
+            for c in range(defs.N_CELLS):
+                if board.IS_INNER_CELL[c] != 0:
+                    count = _emit(actions_out, count, cap, defs.ACT_SELECT, defs.ACT_NONE, c, defs.ACT_NONE)
+                    if count < 0:
+                        return -1
         return count
 
     # --- STAGE_MOVE_SRC (Move token: pick ANY own non-netted tile, incl. HQ, with valid dst) ---
@@ -702,13 +722,24 @@ def legal_actions(state, actions_out) -> int:
                 count = _emit(actions_out, count, cap, defs.ACT_MOVE, defs.ACT_NONE, src, r)
                 if count < 0:
                     return -1
-        # Move to adjacent empty hex + any rot
+        # Move to empty hexes at distance 1 (or distance 2 via empty hex when Outpost Recon Center is active!)
+        reachable = np.zeros(defs.N_CELLS, dtype=np.int8)
+        recon_active = has_recon[player] != 0
         for d in range(defs.N_DIRS):
             nb = board.NEIGHBORS[src, d]
             if nb < 0 or cells[nb, defs.COL_TYPE] != defs.T_NONE:
                 continue
+            reachable[nb] = 1
+            if recon_active:
+                for d2 in range(defs.N_DIRS):
+                    nb2 = board.NEIGHBORS[nb, d2]
+                    if nb2 >= 0 and nb2 != src and cells[nb2, defs.COL_TYPE] == defs.T_NONE:
+                        reachable[nb2] = 1
+        for dst in range(defs.N_CELLS):
+            if reachable[dst] == 0:
+                continue
             for r in range(period):
-                count = _emit(actions_out, count, cap, defs.ACT_MOVE, defs.ACT_NONE, nb, r)
+                count = _emit(actions_out, count, cap, defs.ACT_MOVE, defs.ACT_NONE, dst, r)
                 if count < 0:
                     return -1
         return count
@@ -750,19 +781,19 @@ def legal_actions(state, actions_out) -> int:
     if stage == defs.STAGE_MEDIC_PICK:
         pending = _pending_view(state)
         meds = np.empty(defs.N_CELLS, dtype=np.int8)
-        nm = battle.find_usable_medics(cells, pending, is_netted, player, meds)
+        nm = battle.find_usable_medics(cells, pending, is_netted, mod_own, player, meds)
         for i in range(nm):
             count = _emit(actions_out, count, cap, defs.ACT_SELECT, defs.ACT_NONE, int(meds[i]), defs.ACT_NONE)
             if count < 0:
                 return -1
         return count
 
-    # --- STAGE_MEDIC_TARGET (Resumable battle) ---
+    # --- STAGE_MEDIC_TARGET (Resumable battle / Bomb) ---
     if stage == defs.STAGE_MEDIC_TARGET:
         pending = _pending_view(state)
         m_cell = int(state[defs.META_SRC_CELL])
         tgts = np.empty(defs.N_DIRS, dtype=np.int8)
-        nt = battle.medic_protected_wounded(cells, pending, is_netted, m_cell, tgts)
+        nt = battle.medic_protected_wounded(cells, pending, is_netted, mod_own, m_cell, tgts)
         for i in range(nt):
             count = _emit(actions_out, count, cap, defs.ACT_SELECT, defs.ACT_NONE, int(tgts[i]), defs.ACT_NONE)
             if count < 0:
@@ -780,6 +811,17 @@ def legal_actions(state, actions_out) -> int:
                 if count < 0:
                     return -1
         # Optional: skip Quartermaster conversion
+        count = _emit(actions_out, count, cap, defs.ACT_END, defs.ACT_NONE, defs.ACT_NONE, defs.ACT_NONE)
+        if count < 0:
+            return -1
+        return count
+
+    # --- STAGE_CLOWN_CHOICE (Resumable battle: Moloch Clown explode vs normal attack) ---
+    if stage == defs.STAGE_CLOWN_CHOICE:
+        cc = int(state[defs.META_AUX_CELL])
+        count = _emit(actions_out, count, cap, defs.ACT_SELECT, defs.ACT_NONE, cc, defs.ACT_NONE)
+        if count < 0:
+            return -1
         count = _emit(actions_out, count, cap, defs.ACT_END, defs.ACT_NONE, defs.ACT_NONE, defs.ACT_NONE)
         if count < 0:
             return -1
@@ -849,53 +891,79 @@ def _resolve_instant_hit_with_medic(
     state, cells, tgt: int, is_grenade: bool, prebattle_cells, log, log_pos: int, cap: int
 ) -> int:
     """
-    Apply Sniper (1 dmg) or Grenade (destroy) to `tgt`, checking enemy Medics first (NH 3.0 p. 10, 17).
-    If 1 enemy Medic protects `tgt`, auto-sacrifice it; if 2+, pause at STAGE_MEDIC_PICK for enemy.
+    Apply Sniper (1 dmg) or Grenade (destroy) to `tgt`, using the unified mandatory Medic resolver.
     """
     t = int(cells[tgt, defs.COL_TYPE])
-    enemy = int(cells[tgt, defs.COL_OWNER])
     pending = _pending_view(state)
     for c in range(defs.N_CELLS):
         pending[c] = 0
+        cells[c, defs.COL_FLAGS] &= ~defs.CFLAG_MEDIC_SAVED
 
-    is_netted = np.empty(defs.N_CELLS, dtype=np.int8)
-    bm = np.empty(defs.N_CELLS, dtype=np.int8)
-    br = np.empty(defs.N_CELLS, dtype=np.int8)
-    bi = np.empty(defs.N_CELLS, dtype=np.int8)
-    ht = np.empty(defs.N_CELLS, dtype=np.int8)
-    hm = np.empty(defs.N_CELLS, dtype=np.int8)
-    hq = np.empty(defs.N_CELLS, dtype=np.int8)
-    battle.compute_board_modifiers(cells, is_netted, bm, br, bi, ht, hm, hq)
-
+    _copy_cells(cells, prebattle_cells)
     pending[tgt] = int(HP[t]) if is_grenade else 1
-    meds = np.empty(defs.N_CELLS, dtype=np.int8)
-    nm = battle.find_usable_medics(cells, pending, is_netted, enemy, meds)
+    state[defs.META_RETURN_PLAYER] = state[defs.META_PLAYER]
+    state[defs.META_BATTLE_INIT] = -1
+    state[defs.META_BATTLE_SUBPHASE] = defs.BSUB_MEDIC_P1
+    finished, log_pos = battle.resolve_nonbattle_medics_and_deaths(state, log, log_pos)
+    if finished:
+        return _return_to_place_or_end(state, prebattle_cells, log, log_pos)
+    return log_pos
 
-    if nm == 1:
-        _copy_cells(cells, prebattle_cells)
-        log_pos = battle.apply_medic_save(cells, pending, int(meds[0]), tgt, 0, log, log_pos, cap)
-        cells[tgt, defs.COL_FLAGS] &= ~defs.CFLAG_MEDIC_SAVED
+
+@njit(cache=True, nogil=True)
+def _resolve_bomb(state, cells, center_cell: int, prebattle_cells, log, log_pos: int, cap: int) -> int:
+    """
+    NH 3.0 p. 11, 16: Moloch Bomb / Air Strike hits `center_cell` + all 6 neighbors (7 hexes)
+    for 1 wound each (friendly & enemy, NEVER HQs), with full dual-player mandatory Medic checks!
+    """
+    pending = _pending_view(state)
+    for c in range(defs.N_CELLS):
+        pending[c] = 0
+        cells[c, defs.COL_FLAGS] &= ~defs.CFLAG_MEDIC_SAVED
+
+    _copy_cells(cells, prebattle_cells)
+    any_hit = False
+
+    t0 = int(cells[center_cell, defs.COL_TYPE])
+    if t0 != defs.T_NONE and not IS_HQ[t0]:
+        pending[center_cell] = 1
+        any_hit = True
+        if log_pos < cap:
+            log[log_pos, 0] = defs.EV_BOMB
+            log[log_pos, 1] = 0
+            log[log_pos, 2] = center_cell
+            log[log_pos, 3] = 0
+            log[log_pos, 4] = center_cell
+            log[log_pos, 5] = 1
+            log_pos += 1
+
+    for d in range(defs.N_DIRS):
+        nb = board.NEIGHBORS[center_cell, d]
+        if nb < 0:
+            continue
+        tn = int(cells[nb, defs.COL_TYPE])
+        if tn != defs.T_NONE and not IS_HQ[tn]:
+            pending[nb] = 1
+            any_hit = True
+            if log_pos < cap:
+                log[log_pos, 0] = defs.EV_BOMB
+                log[log_pos, 1] = 0
+                log[log_pos, 2] = center_cell
+                log[log_pos, 3] = d
+                log[log_pos, 4] = nb
+                log[log_pos, 5] = 1
+                log_pos += 1
+
+    if not any_hit:
         return _return_to_place_or_end(state, prebattle_cells, log, log_pos)
 
-    if nm > 1:
-        # Enemy picks which connected Medic absorbs the Sniper/Grenade hit!
-        state[defs.META_RETURN_PLAYER] = state[defs.META_PLAYER]
-        state[defs.META_PLAYER] = enemy
-        state[defs.META_STAGE] = defs.STAGE_MEDIC_PICK
-        state[defs.META_SRC_CELL] = defs.ACT_NONE
-        state[defs.META_AUX_CELL] = tgt
-        return log_pos
-
-    pending[tgt] = 0
-    if is_grenade:
-        for k in range(defs.CELL_BYTES):
-            cells[tgt, k] = 0
-    else:
-        cells[tgt, defs.COL_DMG] = int(cells[tgt, defs.COL_DMG]) + 1
-        if cells[tgt, defs.COL_DMG] >= HP[t]:
-            for k in range(defs.CELL_BYTES):
-                cells[tgt, k] = 0
-    return _return_to_place_or_end(state, prebattle_cells, log, log_pos)
+    state[defs.META_RETURN_PLAYER] = state[defs.META_PLAYER]
+    state[defs.META_BATTLE_INIT] = -1
+    state[defs.META_BATTLE_SUBPHASE] = defs.BSUB_MEDIC_P1
+    finished, log_pos = battle.resolve_nonbattle_medics_and_deaths(state, log, log_pos)
+    if finished:
+        return _return_to_place_or_end(state, prebattle_cells, log, log_pos)
+    return log_pos
 
 
 @njit(cache=True, nogil=True)
@@ -1028,7 +1096,10 @@ def step_action(state, action, alive_buffer, prebattle_cells, log, log_start: in
             ht = np.empty(defs.N_CELLS, dtype=np.int8)
             hm = np.empty(defs.N_CELLS, dtype=np.int8)
             hq = np.empty(defs.N_CELLS, dtype=np.int8)
-            battle.compute_board_modifiers(cells, is_netted, bm, br, bi, ht, hm, hq)
+            ea = np.empty(defs.N_CELLS, dtype=np.int8)
+            mo = np.empty(defs.N_CELLS, dtype=np.int8)
+            hr = np.empty(3, dtype=np.int8)
+            battle.compute_board_modifiers(cells, is_netted, bm, br, bi, ht, hm, hq, ea, mo, hr)
 
             if tk == defs.ATOK_MOVE:
                 # Auto-skip STAGE_MOVE_SRC if only 1 movable own tile exists (incl. HQ per NH 3.0)
@@ -1098,6 +1169,10 @@ def step_action(state, action, alive_buffer, prebattle_cells, log, log_start: in
                     state[defs.META_STAGE] = defs.STAGE_PUSH_SRC
                 return log_pos
 
+            if tk == defs.ATOK_BOMB:
+                state[defs.META_STAGE] = defs.STAGE_SELECT_TARGET
+                return log_pos
+
         if kind == defs.ACT_SELECT:
             # Board-initiated move (prefer Transport before innate Mobility so unit keeps Mobility if moving away)
             src = int(action[defs.ACT_CELL])
@@ -1108,7 +1183,10 @@ def step_action(state, action, alive_buffer, prebattle_cells, log, log_start: in
             ht = np.empty(defs.N_CELLS, dtype=np.int8)
             hm = np.empty(defs.N_CELLS, dtype=np.int8)
             hq = np.empty(defs.N_CELLS, dtype=np.int8)
-            battle.compute_board_modifiers(cells, is_netted, bm, br, bi, ht, hm, hq)
+            ea = np.empty(defs.N_CELLS, dtype=np.int8)
+            mo = np.empty(defs.N_CELLS, dtype=np.int8)
+            hr = np.empty(3, dtype=np.int8)
+            battle.compute_board_modifiers(cells, is_netted, bm, br, bi, ht, hm, hq, ea, mo, hr)
 
             flags = int(cells[src, defs.COL_FLAGS])
             if ht[src] != 0 and (flags & defs.CFLAG_USED_TRANSPORT) == 0:
@@ -1120,7 +1198,7 @@ def step_action(state, action, alive_buffer, prebattle_cells, log, log_start: in
             state[defs.META_STAGE] = defs.STAGE_MOVE_DST
             return log_pos
 
-    # --- 3. STAGE_SELECT_TARGET (Sniper / Grenade) ---
+    # --- 3. STAGE_SELECT_TARGET (Sniper / Grenade / Bomb) ---
     if stage == defs.STAGE_SELECT_TARGET:
         tgt = int(action[defs.ACT_CELL])
         atok = int(state[defs.META_ACTIVE_TOKEN])
@@ -1132,6 +1210,8 @@ def step_action(state, action, alive_buffer, prebattle_cells, log, log_start: in
             return _resolve_instant_hit_with_medic(
                 state, cells, tgt, True, prebattle_cells, log, log_pos, cap
             )
+        if atok == defs.ATOK_BOMB:
+            return _resolve_bomb(state, cells, tgt, prebattle_cells, log, log_pos, cap)
         return _return_to_place_or_end(state, prebattle_cells, log, log_pos)
 
     # --- 4. STAGE_MOVE_SRC ---
@@ -1178,7 +1258,10 @@ def step_action(state, action, alive_buffer, prebattle_cells, log, log_start: in
         ht = np.empty(defs.N_CELLS, dtype=np.int8)
         hm = np.empty(defs.N_CELLS, dtype=np.int8)
         hq = np.empty(defs.N_CELLS, dtype=np.int8)
-        battle.compute_board_modifiers(cells, is_netted, bm, br, bi, ht, hm, hq)
+        ea = np.empty(defs.N_CELLS, dtype=np.int8)
+        mo = np.empty(defs.N_CELLS, dtype=np.int8)
+        hr = np.empty(3, dtype=np.int8)
+        battle.compute_board_modifiers(cells, is_netted, bm, br, bi, ht, hm, hq, ea, mo, hr)
 
         tmp_e = np.empty(defs.N_DIRS, dtype=np.int8)
         ne = _pusher_valid_enemies(cells, src, player, is_netted, tmp_e)
@@ -1203,19 +1286,10 @@ def step_action(state, action, alive_buffer, prebattle_cells, log, log_start: in
         _execute_push(cells, en_c, dst)
         return _return_to_place_or_end(state, prebattle_cells, log, log_pos)
 
-    # --- 9. STAGE_MEDIC_PICK (Mandatory Medic: battle OR Sniper/Grenade) ---
+    # --- 9. STAGE_MEDIC_PICK (Mandatory Medic: battle OR Bomb / Sniper / Grenade) ---
     if stage == defs.STAGE_MEDIC_PICK:
         m_cell = int(action[defs.ACT_CELL])
         pending = _pending_view(state)
-
-        # Non-battle Medic choice (Sniper / Grenade hitting a unit protected by >=2 enemy Medics)
-        if int(state[defs.META_BATTLE_INIT]) < 0:
-            tgt = int(state[defs.META_AUX_CELL])
-            _copy_cells(cells, prebattle_cells)
-            log_pos = battle.apply_medic_save(cells, pending, m_cell, tgt, 0, log, log_pos, cap)
-            cells[tgt, defs.COL_FLAGS] &= ~defs.CFLAG_MEDIC_SAVED
-            return _return_to_place_or_end(state, prebattle_cells, log, log_pos)
-
         is_netted = np.empty(defs.N_CELLS, dtype=np.int8)
         bm = np.empty(defs.N_CELLS, dtype=np.int8)
         br = np.empty(defs.N_CELLS, dtype=np.int8)
@@ -1223,34 +1297,47 @@ def step_action(state, action, alive_buffer, prebattle_cells, log, log_start: in
         ht = np.empty(defs.N_CELLS, dtype=np.int8)
         hm = np.empty(defs.N_CELLS, dtype=np.int8)
         hq = np.empty(defs.N_CELLS, dtype=np.int8)
-        battle.compute_board_modifiers(cells, is_netted, bm, br, bi, ht, hm, hq)
+        ea = np.empty(defs.N_CELLS, dtype=np.int8)
+        mo = np.empty(defs.N_CELLS, dtype=np.int8)
+        hr = np.empty(3, dtype=np.int8)
+        battle.compute_board_modifiers(cells, is_netted, bm, br, bi, ht, hm, hq, ea, mo, hr)
 
         tgts = np.empty(defs.N_DIRS, dtype=np.int8)
-        nt = battle.medic_protected_wounded(cells, pending, is_netted, m_cell, tgts)
+        nt = battle.medic_protected_wounded(cells, pending, is_netted, mo, m_cell, tgts)
         if nt == 1:
-            log_pos = battle.apply_medic_save(
-                cells, pending, m_cell, int(tgts[0]), int(state[defs.META_BATTLE_INIT]), log, log_pos, cap
-            )
-            finished, log_pos = battle.battle_resume(state, log, log_pos)
+            in_battle = int(state[defs.META_BATTLE_INIT]) >= 0
+            rnd = int(state[defs.META_BATTLE_INIT]) if in_battle else 0
+            log_pos = battle.apply_medic_save(cells, pending, m_cell, int(tgts[0]), rnd, log, log_pos, cap)
+            if in_battle:
+                finished, log_pos = battle.battle_resume(state, log, log_pos)
+                if finished:
+                    return _after_battle_finished(state, prebattle_cells, log, log_pos)
+                return log_pos
+            finished, log_pos = battle.resolve_nonbattle_medics_and_deaths(state, log, log_pos)
             if finished:
-                return _after_battle_finished(state, prebattle_cells, log, log_pos)
+                return _return_to_place_or_end(state, prebattle_cells, log, log_pos)
             return log_pos
 
         state[defs.META_SRC_CELL] = m_cell
         state[defs.META_STAGE] = defs.STAGE_MEDIC_TARGET
         return log_pos
 
-    # --- 10. STAGE_MEDIC_TARGET (Resumable battle) ---
+    # --- 10. STAGE_MEDIC_TARGET (Resumable battle OR Bomb) ---
     if stage == defs.STAGE_MEDIC_TARGET:
         m_cell = int(state[defs.META_SRC_CELL])
         u_cell = int(action[defs.ACT_CELL])
         pending = _pending_view(state)
-        log_pos = battle.apply_medic_save(
-            cells, pending, m_cell, u_cell, int(state[defs.META_BATTLE_INIT]), log, log_pos, cap
-        )
-        finished, log_pos = battle.battle_resume(state, log, log_pos)
+        in_battle = int(state[defs.META_BATTLE_INIT]) >= 0
+        rnd = int(state[defs.META_BATTLE_INIT]) if in_battle else 0
+        log_pos = battle.apply_medic_save(cells, pending, m_cell, u_cell, rnd, log, log_pos, cap)
+        if in_battle:
+            finished, log_pos = battle.battle_resume(state, log, log_pos)
+            if finished:
+                return _after_battle_finished(state, prebattle_cells, log, log_pos)
+            return log_pos
+        finished, log_pos = battle.resolve_nonbattle_medics_and_deaths(state, log, log_pos)
         if finished:
-            return _after_battle_finished(state, prebattle_cells, log, log_pos)
+            return _return_to_place_or_end(state, prebattle_cells, log, log_pos)
         return log_pos
 
     # --- 11. STAGE_QM_CHOICE (Resumable battle) ---
@@ -1262,6 +1349,21 @@ def step_action(state, action, alive_buffer, prebattle_cells, log, log_start: in
             cells[uc, defs.COL_FLAGS] = (
                 (int(cells[uc, defs.COL_FLAGS]) & ~defs.CFLAG_QM_DIR_MASK)
                 | ((conv_dir + 1) << defs.CFLAG_QM_DIR_SHIFT)
+            )
+        finished, log_pos = battle.battle_resume(state, log, log_pos)
+        if finished:
+            return _after_battle_finished(state, prebattle_cells, log, log_pos)
+        return log_pos
+
+    # --- 12. STAGE_CLOWN_CHOICE (Resumable battle: Moloch Clown) ---
+    if stage == defs.STAGE_CLOWN_CHOICE:
+        cc = int(state[defs.META_AUX_CELL])
+        done_bit = defs.BFLAG_CLOWN_P1_DONE if player == defs.OWNER_P1 else defs.BFLAG_CLOWN_P2_DONE
+        state[defs.META_BATTLE_FLAGS] = int(state[defs.META_BATTLE_FLAGS]) | done_bit
+        if kind == defs.ACT_SELECT:
+            cells[cc, defs.COL_FLAGS] = (
+                (int(cells[cc, defs.COL_FLAGS]) & ~defs.CFLAG_QM_DIR_MASK)
+                | (defs.CFLAG_CLOWN_EXPLODE_RAW << defs.CFLAG_QM_DIR_SHIFT)
             )
         finished, log_pos = battle.battle_resume(state, log, log_pos)
         if finished:

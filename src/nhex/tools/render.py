@@ -14,11 +14,14 @@ from ..tiles import (
     HP,
     INIT_MASK,
     IS_HQ,
+    MOD_ENEMY_INIT_ROT,
+    MOD_EXTRA_ACT_ROT,
     MOD_INIT_ROT,
     MOD_MEDIC_ROT,
     MOD_MELEE_ROT,
     MOD_QM_ROT,
     MOD_RANGED_ROT,
+    MOD_SCOPER_ROT,
     MOD_TRANSPORT_ROT,
     NET_ROT,
     PIERCING_ROT,
@@ -56,6 +59,9 @@ def _atk_chars(tile_type: int, rot: int) -> list[str]:
         + MOD_TRANSPORT_ROT[tile_type, rot]
         + MOD_MEDIC_ROT[tile_type, rot]
         + MOD_QM_ROT[tile_type, rot]
+        + MOD_EXTRA_ACT_ROT[tile_type, rot]
+        + MOD_ENEMY_INIT_ROT[tile_type, rot]
+        + MOD_SCOPER_ROT[tile_type, rot]
     )
     chars = []
     for d in range(defs.N_DIRS):
@@ -216,6 +222,12 @@ def format_log(log: np.ndarray, log_count: int) -> str:
         elif ev == defs.EV_MEDIC:
             med, owner, saved, ign = int(log[k, 2]), int(log[k, 3]), int(log[k, 4]), int(log[k, 5])
             lines.append(f"[INIT {rnd}] MEDIC cell {med:2d} (P{owner}) saved cell {saved:2d} (ignored {ign} dmg)")
+        elif ev == defs.EV_EXPLOSION:
+            src, d, dst, dmg = int(log[k, 2]), int(log[k, 3]), int(log[k, 4]), int(log[k, 5])
+            lines.append(f"[INIT {rnd}] EXPLODE cell {src:2d} ***(dmg={dmg})***> cell {dst:2d}")
+        elif ev == defs.EV_BOMB:
+            src, d, dst, dmg = int(log[k, 2]), int(log[k, 3]), int(log[k, 4]), int(log[k, 5])
+            lines.append(f"[BOMB]   center {src:2d} ***(dmg={dmg})***> cell {dst:2d}")
         else:
             lines.append(f"[INIT {rnd}] UNKNOWN_EVENT({ev})")
     return "\n".join(lines)

@@ -39,10 +39,14 @@ TEXT_MUTED = "#9AA7C0"
 ARMY_FILL = {
     defs.ARMY_HEGEMONY: "#4B3B12",   # warm dark ochre/gold
     defs.ARMY_BORGO: "#14384E",      # dark tactical steel-blue
+    defs.ARMY_MOLOCH: "#4E1919",     # dark crimson-iron
+    defs.ARMY_OUTPOST: "#194326",    # dark military olive-green
 }
 ARMY_ACCENT = {
     defs.ARMY_HEGEMONY: "#E5B42B",
     defs.ARMY_BORGO: "#3AA8E8",
+    defs.ARMY_MOLOCH: "#F05454",
+    defs.ARMY_OUTPOST: "#4ADE80",
 }
 OWNER_RING = {
     defs.OWNER_P1: "#FF5E5B",        # P1 coral-red ring
@@ -56,6 +60,7 @@ SHORT_LABELS = {
     "sniper": "SNIPER",
     "push_back": "PUSH",
     "grenade": "GRENADE",
+    "bomb": "BOMB",
     "heg_hq": "HEG HQ",
     "heg_runner": "Runner",
     "heg_thug": "Thug",
@@ -82,6 +87,38 @@ SHORT_LABELS = {
     "bor_officer": "Officer",
     "bor_super_officer": "Sup.Off",
     "bor_scout": "Scout",
+    "mol_hq": "MOL HQ",
+    "mol_blocker": "Blocker",
+    "mol_hybrid": "Hybrid",
+    "mol_gauss_cannon": "Gauss",
+    "mol_juggernaut": "Juggern.",
+    "mol_hunter_killer": "Hunter-K",
+    "mol_clown": "Clown",
+    "mol_armored_hunter": "Arm.Hunt",
+    "mol_armored_guard": "Arm.Grd",
+    "mol_guard": "Guard",
+    "mol_protector": "Protect.",
+    "mol_hornet": "Hornet",
+    "mol_net_fighter": "Net Fgt",
+    "mol_stormtrooper": "Stormtr.",
+    "mol_mother": "Mother",
+    "mol_medic": "Medic",
+    "mol_brain": "Brain",
+    "mol_officer": "Officer",
+    "mol_scout": "Scout",
+    "out_hq": "OUT HQ",
+    "out_runner": "Runner",
+    "out_hmg": "HMG",
+    "out_commando": "Commando",
+    "out_annihilator": "Annihil.",
+    "out_mobile_armor": "Mob.Arm",
+    "out_brawler": "Brawler",
+    "out_saboteur": "Saboteur",
+    "out_recon_center": "Recon",
+    "out_medic": "Medic",
+    "out_officer": "Officer",
+    "out_scoper": "Scoper",
+    "out_scout": "Scout",
 }
 
 # Precomputed badge anchors per (tile_type, rot):
@@ -106,6 +143,7 @@ def _edge_obstacles_norm(tile_type: int, rot: int) -> tuple[list[tuple[float, fl
 
         base_m = int(tiles.ATTACK_ROT[tile_type, rot, d])
         base_r = int(tiles.RANGED_ROT[tile_type, rot, d])
+        base_p = int(tiles.PIERCING_ROT[tile_type, rot, d])
         base_n = int(tiles.NET_ROT[tile_type, rot, d])
         base_s = int(tiles.SHIELD_ROT[tile_type, rot, d])
         is_mod = spec.category == tiles.CAT_MODULE and (
@@ -115,12 +153,15 @@ def _edge_obstacles_norm(tile_type: int, rot: int) -> tuple[list[tuple[float, fl
             or tiles.MOD_TRANSPORT_ROT[tile_type, rot, d] > 0
             or tiles.MOD_MEDIC_ROT[tile_type, rot, d] > 0
             or tiles.MOD_QM_ROT[tile_type, rot, d] > 0
+            or tiles.MOD_EXTRA_ACT_ROT[tile_type, rot, d] > 0
+            or tiles.MOD_ENEMY_INIT_ROT[tile_type, rot, d] > 0
+            or tiles.MOD_SCOPER_ROT[tile_type, rot, d] > 0
         )
 
         if base_m > 0:
             busy.add(d)
             obs.append((ux * r_in * 0.72, uy * r_in * 0.72, 0.25))
-        if base_r > 0:
+        if base_r > 0 or base_p > 0:
             busy.add(d)
             off = 0.18 if base_m > 0 else 0.0
             obs.append((ux * r_in * 0.70 + px * off, uy * r_in * 0.70 + py * off, 0.23))
@@ -284,6 +325,10 @@ def tile_army_hint(tile_type: int) -> int | None:
         return defs.ARMY_HEGEMONY
     if name.startswith("bor_"):
         return defs.ARMY_BORGO
+    if name.startswith("mol_"):
+        return defs.ARMY_MOLOCH
+    if name.startswith("out_"):
+        return defs.ARMY_OUTPOST
     return None
 
 
@@ -377,6 +422,7 @@ def describe_tile_detailed(t: int) -> str:
             defs.ATOK_SNIPER: "Zadaje 1 ranę wybranej wrogiej jednostce/modułowi (nie HQ).",
             defs.ATOK_PUSH_BACK: "Odepchnij sąsiedniego wroga o 1 pole (przeciwnik wybiera pole, jeśli >1).",
             defs.ATOK_GRENADE: "Niszczy wybranego wroga obok HQ Borgo (nie działa, gdy HQ jest w sieci).",
+            defs.ATOK_BOMB: "Zadaje 1 ranę na wybranym polu wewnętrznym + 6 sąsiadach (7 heksów, bez HQ).",
         }.get(spec.token_kind, "")
         lines.append(desc)
         return "\n".join(lines)
@@ -400,8 +446,15 @@ def describe_tile_detailed(t: int) -> str:
     _fmt(spec.mod_transport, "Moduł Transport (ruch sąsiadów 1×/turę)")
     _fmt(spec.mod_medic, "Moduł Medyk (poświęca się, by anulować atak)")
     _fmt(spec.mod_qm, "Moduł Kwatermistrz (konwersja 1 ataku melee↔ranged)")
+    _fmt(spec.mod_extra_act, "Matka / HQ Posterunku (dodatkowy atak o 1 Inicjatywę niżej)")
+    _fmt(spec.mod_enemy_init, "Dywersant (-1 Inicjatywa sąsiednich wrogów)")
+    _fmt(spec.mod_scoper, "Skoper (przejmuje wrogie Moduły)")
     if spec.mobility:
         lines.append("  Cecha: Mobilność (dodatkowy ruch 1×/turę)")
+    if spec.clown:
+        lines.append("  Cecha: Eksplozja (w swojej inicjatywie może wybuchnąć: 1 rana wszystkim 6 sąsiadom w tym HQ)")
+    if spec.recon_center:
+        lines.append("  Cecha: Centrum Rozpoznania (własne ruchy do 2 pól na całej planszy)")
     return "\n".join(lines)
 
 
@@ -419,7 +472,9 @@ def draw_hex_tile(
     buff_m: int = 0,
     buff_r: int = 0,
     buff_i: int = 0,
+    extra_act: int = 0,
     is_netted: bool = False,
+    is_hijacked: bool = False,
     highlight_color: str | None = None,
     ghost: bool = False,
     tags: tuple[str, ...] = (),
@@ -475,6 +530,8 @@ def draw_hex_tile(
         px, py = -uy, ux
 
         # 2a. Module connection pins
+        is_enemy_mod = tiles.MOD_ENEMY_INIT_ROT[tile_type, rot, d] > 0
+        is_scoper_mod = tiles.MOD_SCOPER_ROT[tile_type, rot, d] > 0
         is_mod_dir = (
             tiles.MOD_MELEE_ROT[tile_type, rot, d] > 0
             or tiles.MOD_RANGED_ROT[tile_type, rot, d] > 0
@@ -482,17 +539,21 @@ def draw_hex_tile(
             or tiles.MOD_TRANSPORT_ROT[tile_type, rot, d] > 0
             or tiles.MOD_MEDIC_ROT[tile_type, rot, d] > 0
             or tiles.MOD_QM_ROT[tile_type, rot, d] > 0
+            or tiles.MOD_EXTRA_ACT_ROT[tile_type, rot, d] > 0
+            or is_enemy_mod
+            or is_scoper_mod
         )
         if is_mod_dir and spec.category == tiles.CAT_MODULE:
+            pin_col = "#FF7A59" if is_enemy_mod else ("#38D9F5" if is_scoper_mod else "#4AE396")
             mx = cx + ux * (r_in * 0.84)
             my = cy + uy * (r_in * 0.84)
             bx = cx + ux * (r_in * 0.50)
             by = cy + uy * (r_in * 0.50)
-            canvas.create_line(bx, by, mx, my, fill="#4AE396", width=max(2.0, radius * 0.075), tags=tags)
+            canvas.create_line(bx, by, mx, my, fill=pin_col, width=max(2.0, radius * 0.075), tags=tags)
             canvas.create_oval(
                 mx - radius * 0.075, my - radius * 0.075,
                 mx + radius * 0.075, my + radius * 0.075,
-                fill="#4AE396", outline="#0F241A", width=1, tags=tags,
+                fill=pin_col, outline="#0F241A", width=1, tags=tags,
             )
 
         # 2b. Shield arc along outer edge
@@ -548,6 +609,17 @@ def draw_hex_tile(
                     font=("Segoe UI", max(7, int(radius * 0.17)), "bold"), tags=tags,
                 )
 
+        # 2d-bis. Piercing / Gauss laser arrow (magenta/violet)
+        base_p = int(tiles.PIERCING_ROT[tile_type, rot, d])
+        if base_p > 0:
+            t1x, t1y = cx + ux * (r_in * 0.92), cy + uy * (r_in * 0.92)
+            b1x, b1y = cx + ux * (r_in * 0.45), cy + uy * (r_in * 0.45)
+            canvas.create_line(
+                b1x, b1y, t1x, t1y,
+                fill="#D070FF", width=max(2.4, radius * 0.085), arrow=tk.LAST,
+                arrowshape=(radius * 0.19, radius * 0.23, radius * 0.11), tags=tags,
+            )
+
         # 2e. Net circle mesh
         if tiles.NET_ROT[tile_type, rot, d] > 0:
             off_lat = -radius * 0.20 if base_m > 0 else 0.0
@@ -567,8 +639,12 @@ def draw_hex_tile(
     if spec.category == tiles.CAT_HQ:
         if tiles.HAS_MOD_MELEE[tile_type]:
             sub_parts.append("+1M")
+        if tiles.HAS_MOD_RANGED[tile_type]:
+            sub_parts.append("+1R")
         if tiles.HAS_MOD_INIT[tile_type]:
             sub_parts.append("+1I")
+        if tiles.HAS_EXTRA_ACT[tile_type]:
+            sub_parts.append("+ACT")
     elif spec.category == tiles.CAT_MODULE:
         if tiles.HAS_MOD_MELEE[tile_type]:
             sub_parts.append("+1M")
@@ -582,10 +658,20 @@ def draw_hex_tile(
             sub_parts.append("MEDIC")
         if tiles.HAS_QM[tile_type]:
             sub_parts.append("M↔R")
+        if tiles.HAS_EXTRA_ACT[tile_type]:
+            sub_parts.append("+ACT")
+        if tiles.HAS_ENEMY_INIT[tile_type]:
+            sub_parts.append("-1I")
+        if tiles.IS_RECON[tile_type]:
+            sub_parts.append("2×MOV")
+        if tiles.HAS_SCOPER[tile_type]:
+            sub_parts.append("STEAL")
+    elif spec.category == tiles.CAT_UNIT and spec.clown:
+        sub_parts.append("BOOM")
     elif spec.category == tiles.CAT_TOKEN:
         sub_parts.append("TOKEN")
 
-    has_sub = bool(sub_parts) or is_netted
+    has_sub = bool(sub_parts) or is_netted or is_hijacked
     pill_w = radius * 0.56
     pill_h = radius * (0.26 if has_sub else 0.17)
     canvas.create_rectangle(
@@ -609,6 +695,14 @@ def draw_hex_tile(
             font=("Segoe UI", max(6, int(radius * 0.15)), "bold"),
             tags=tags,
         )
+    elif is_hijacked:
+        canvas.create_text(
+            cx, cy + radius * 0.13,
+            text="HIJACKED",
+            fill="#38D9F5",
+            font=("Segoe UI", max(6, int(radius * 0.14)), "bold"),
+            tags=tags,
+        )
     elif sub_parts:
         canvas.create_text(
             cx, cy + radius * 0.13,
@@ -625,17 +719,22 @@ def draw_hex_tile(
         dx, dy = layout["init"]
         ix, iy = cx + dx * radius, cy + dy * radius
         eff_inits = [max(0, min(defs.MAX_INITIATIVE, lv + buff_i)) for lv in spec.inits]
+        for _ in range(max(0, int(extra_act))):
+            ml = min(eff_inits)
+            if ml > 0 and (ml - 1) not in eff_inits:
+                eff_inits.append(ml - 1)
+        eff_inits = sorted(set(eff_inits), reverse=True)
         init_txt = "/".join(str(x) for x in eff_inits)
-        ir = radius * 0.165
-        ib_bg = "#1F6E3D" if buff_i > 0 else "#101520"
-        ib_fg = "#A9FFCB" if buff_i > 0 else "#FFFFFF"
+        ir = radius * (0.195 if len(eff_inits) >= 3 else (0.18 if len(eff_inits) == 2 else 0.165))
+        ib_bg = "#1F6E3D" if (buff_i > 0 or extra_act > 0) else ("#7A1E1E" if buff_i < 0 else "#101520")
+        ib_fg = "#A9FFCB" if (buff_i > 0 or extra_act > 0) else ("#FFB3B3" if buff_i < 0 else "#FFFFFF")
         canvas.create_oval(
             ix - ir, iy - ir, ix + ir, iy + ir,
             fill=ib_bg, outline="#E2E8F0", width=1.4, tags=tags,
         )
         canvas.create_text(
             ix, iy, text=init_txt, fill=ib_fg,
-            font=("Segoe UI", max(7, int(radius * 0.19)), "bold"),
+            font=("Segoe UI", max(6, int(radius * (0.14 if len(eff_inits) >= 3 else (0.16 if len(eff_inits) == 2 else 0.19)))), "bold"),
             tags=tags,
         )
 

@@ -37,6 +37,10 @@ tiles_data = [
 
 NEIGHBORS = np.array(tiles_data, dtype=np.int8)
 NEIGHBORS.setflags(write=False)
+
+# 7 inner (non-edge) hexes where all 6 neighbors lie inside the board (legal Bomb targets!)
+IS_INNER_CELL = np.all(NEIGHBORS >= 0, axis=1).astype(np.int8)
+IS_INNER_CELL.setflags(write=False)
 # --------------------------------------------------
 # Direction geometry
 # --------------------------------------------------

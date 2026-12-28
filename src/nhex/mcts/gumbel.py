@@ -37,6 +37,7 @@ class GumbelConfig:
     add_gumbel_noise: bool = True
     gumbel_scale: float = 1.0
     gumbel_late_scale: float = 1.0
+    gumbel_final_scale: float = 0.05
     gumbel_late_turn: int = 12
     randomize_undrawn: bool = True
     target_eval_batch: int = 64
@@ -283,8 +284,22 @@ def gumbel_search_batch(
             continue
         n_act = len(r.legal_actions)
         if cfg.add_gumbel_noise:
+            phase_b = int(r.state[defs.META_PHASE])
+            stage_b = int(r.state[defs.META_STAGE])
             turn_b = int(r.state[defs.META_TURN])
-            g_scale = cfg.gumbel_late_scale if turn_b >= cfg.gumbel_late_turn else cfg.gumbel_scale
+            if (
+                phase_b == defs.PHASE_FINAL
+                or phase_b == defs.PHASE_OVERTIME
+                or stage_b == defs.STAGE_MEDIC_PICK
+                or stage_b == defs.STAGE_MEDIC_TARGET
+                or stage_b == defs.STAGE_QM_CHOICE
+                or stage_b == defs.STAGE_CLOWN_CHOICE
+            ):
+                g_scale = cfg.gumbel_final_scale
+            elif turn_b >= cfg.gumbel_late_turn:
+                g_scale = cfg.gumbel_late_scale
+            else:
+                g_scale = cfg.gumbel_scale
             g = rng.gumbel(loc=0.0, scale=1.0, size=n_act) * g_scale
         else:
             g = np.zeros(n_act, dtype=np.float64)

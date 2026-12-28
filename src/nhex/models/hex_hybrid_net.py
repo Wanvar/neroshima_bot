@@ -129,7 +129,7 @@ class DeckSetEncoder(nn.Module):
     def forward(
         self,
         deck_stats: torch.Tensor,
-        tile_embedding: nn.Linear,
+        tile_embedding: nn.Module,
     ) -> torch.Tensor:
         base_emb = tile_embedding(self.deck_base_feats).unsqueeze(0)  # [1, 2, K, D]
         stat_emb = self.stat_proj(deck_stats)                         # [B, 2, K, D]
@@ -154,6 +154,23 @@ class DeckSetEncoder(nn.Module):
 
 
 # --------------------------------------------------------------------------- #
+# Fused SwiGLU FFN (2-GEMM, Tensor Core & CUDA Graph friendly)
+# --------------------------------------------------------------------------- #
+class _SwiGLUFFN(nn.Module):
+    def __init__(self, d_model: int, dim_feedforward: int, dropout: float = 0.05):
+        super().__init__()
+        # Match classical 2-matrix FFN parameter budget: 3 * d_hidden ~= 2 * dim_ff, aligned to 16
+        d_hidden = max(16, int(round((dim_feedforward * 2.0 / 3.0) / 16.0)) * 16)
+        self.w_gate_val = nn.Linear(d_model, d_hidden * 2)
+        self.w_out = nn.Linear(d_hidden, d_model)
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        gate, val = self.w_gate_val(x).chunk(2, dim=-1)
+        return self.drop(self.w_out(self.drop(F.silu(gate) * val)))
+
+
+# --------------------------------------------------------------------------- #
 # Dual-branch HexHybrid block over 28 tokens
 # --------------------------------------------------------------------------- #
 class HexHybridFullBlock(nn.Module):
@@ -164,6 +181,8 @@ class HexHybridFullBlock(nn.Module):
         nhead: int = 6,
         dim_feedforward: int = 192,
         dropout: float = 0.05,
+        use_swiglu: bool = True,
+        use_qk_norm: bool = True,
     ):
         super().__init__()
         if d_model % nhead != 0:
@@ -174,6 +193,7 @@ class HexHybridFullBlock(nn.Module):
         self.nhead = nhead
         self.d_head = d_model // nhead
         self.dropout = dropout
+        self.use_qk_norm = use_qk_norm
 
         self.norm1 = nn.LayerNorm(d_model)
 
@@ -187,6 +207,12 @@ class HexHybridFullBlock(nn.Module):
 
         # Branch B: Global Rel-Biased SDPA on all 28 tokens
         self.qkv = nn.Linear(d_model, d_model * 3)
+        if use_qk_norm:
+            self.q_norm = nn.RMSNorm(self.d_head)
+            self.k_norm = nn.RMSNorm(self.d_head)
+        else:
+            self.q_norm = None
+            self.k_norm = None
         self.rel_bias = nn.Parameter(torch.zeros(N_FULL_SEQ_REL, nhead))
         self.attn_out = nn.Linear(d_model, d_model)
         self.attn_scale = nn.Parameter(torch.full((d_model,), 0.1))
@@ -194,13 +220,16 @@ class HexHybridFullBlock(nn.Module):
         self.drop1 = nn.Dropout(dropout)
 
         self.norm2 = nn.LayerNorm(d_model)
-        self.ffn = nn.Sequential(
-            nn.Linear(d_model, dim_feedforward),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(dim_feedforward, d_model),
-            nn.Dropout(dropout),
-        )
+        if use_swiglu:
+            self.ffn: nn.Module = _SwiGLUFFN(d_model, dim_feedforward, dropout=dropout)
+        else:
+            self.ffn = nn.Sequential(
+                nn.Linear(d_model, dim_feedforward),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(dim_feedforward, d_model),
+                nn.Dropout(dropout),
+            )
 
     def forward(
         self,
@@ -209,7 +238,8 @@ class HexHybridFullBlock(nn.Module):
         valid_mask: torch.Tensor,
         seq_rel: torch.Tensor,
         key_valid: torch.Tensor,
-    ) -> torch.Tensor:
+        return_edges: bool = False,
+    ):
         bsz, seq_len, _ = seq.shape
         x = self.norm1(seq)
 
@@ -228,6 +258,10 @@ class HexHybridFullBlock(nn.Module):
         q = q.transpose(1, 2)
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
+
+        if self.q_norm is not None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
 
         bias = self.rel_bias[seq_rel].permute(2, 0, 1).unsqueeze(0).to(q.dtype)
         attn_bias = bias.expand(bsz, -1, -1, -1).masked_fill(
@@ -250,6 +284,8 @@ class HexHybridFullBlock(nn.Module):
 
         seq = seq + self.drop1(combined)
         seq = seq + self.ffn(self.norm2(seq))
+        if return_edges:
+            return seq, edge_msg
         return seq
 
 
@@ -309,6 +345,56 @@ class _CUDAGraphBucket:
 
 
 # --------------------------------------------------------------------------- #
+# Named architecture presets (benchmarked on RTX 3060, bf16 + CUDA Graphs)
+# --------------------------------------------------------------------------- #
+MODEL_PRESETS: dict[str, dict[str, int | float]] = {
+    # ~0.64M params | 4 layers | fast prototyping
+    "compact": {
+        "d_model": 96,
+        "d_edge": 36,
+        "nhead": 6,
+        "num_layers": 4,
+        "dim_feedforward": 192,
+        "d_policy_pair": 48,
+        "dropout": 0.05,
+        "value_dropout": 0.25,
+        "arch_version": 2,
+    },
+    # ~1.6M params | 5 layers | 1.00x baseline
+    "medium": {
+        "d_model": 144,
+        "d_edge": 54,
+        "nhead": 6,
+        "num_layers": 5,
+        "dim_feedforward": 288,
+        "d_policy_pair": 72,
+        "dropout": 0.05,
+        "value_dropout": 0.25,
+        "arch_version": 2,
+    },
+    # ~10.2M params | 10 layers | ~1.75x medium; all dims x32 Tensor Core aligned, 2 heads/hex dir
+    "large": {
+        "d_model": 288,
+        "d_edge": 96,
+        "nhead": 12,
+        "num_layers": 10,
+        "dim_feedforward": 576,
+        "d_policy_pair": 96,
+        "dropout": 0.07,
+        "value_dropout": 0.25,
+        "arch_version": 2,
+    },
+}
+
+
+def get_model_preset(name: str) -> dict[str, int | float]:
+    key = name.strip().lower()
+    if key not in MODEL_PRESETS:
+        raise ValueError(f"Unknown model preset {name!r}; expected one of {tuple(MODEL_PRESETS)}")
+    return dict(MODEL_PRESETS[key])
+
+
+# --------------------------------------------------------------------------- #
 # Full-Game Production Model: HexHybridNet
 # --------------------------------------------------------------------------- #
 class HexHybridNet(nn.Module):
@@ -326,13 +412,16 @@ class HexHybridNet(nn.Module):
         dim_feedforward: int = 192,
         d_policy_pair: int = 48,
         dropout: float = 0.05,
-        value_dropout: float = 0.10,
+        value_dropout: float = 0.25,
+        arch_version: int = 2,
     ):
         super().__init__()
         self.d_model = d_model
         self.d_edge = d_edge
         self.nhead = nhead
         self.num_layers = num_layers
+        self.arch_version = int(arch_version)
+        is_v2 = self.arch_version >= 2
         self._cuda_graphs: dict[int, _CUDAGraphBucket] = {}
         self._cuda_graph_buckets: tuple[int, ...] = ()
 
@@ -346,7 +435,17 @@ class HexHybridNet(nn.Module):
         )
         self.register_buffer("seq_rel", _FULL_SEQ_REL.clone(), persistent=False)
 
-        self.tile_embedding = nn.Linear(encode_full.TILE_FEAT_DIM, d_model)
+        if is_v2:
+            # Upgrade 5: 2-layer tile stem with LayerNorm + GELU
+            self.tile_embedding: nn.Module = nn.Sequential(
+                nn.Linear(encode_full.TILE_FEAT_DIM, d_model),
+                nn.LayerNorm(d_model),
+                nn.GELU(),
+                nn.Linear(d_model, d_model),
+            )
+        else:
+            self.tile_embedding = nn.Linear(encode_full.TILE_FEAT_DIM, d_model)
+
         self.global_embedding = nn.Sequential(
             nn.Linear(encode_full.GLOBAL_FEAT_DIM, d_model),
             nn.GELU(),
@@ -362,6 +461,8 @@ class HexHybridNet(nn.Module):
                     nhead=nhead,
                     dim_feedforward=dim_feedforward,
                     dropout=dropout,
+                    use_swiglu=is_v2,   # Upgrade 3: SwiGLU FFN
+                    use_qk_norm=is_v2,  # Upgrade 4: QK-Norm (RMSNorm)
                 )
                 for _ in range(num_layers)
             ]
@@ -389,11 +490,7 @@ class HexHybridNet(nn.Module):
             nn.GELU(),
             nn.Linear(d_model // 2, 1),
         )
-        self.move_head = nn.Sequential(
-            nn.Linear(d_model, d_model // 2),
-            nn.GELU(),
-            nn.Linear(d_model // 2, defs.N_ROTS),
-        )
+
         self.place_hand_proj = nn.Linear(d_model, d_policy_pair)
         self.place_cell_proj = nn.Linear(d_model, d_policy_pair)
         self.place_rot_head = nn.Sequential(
@@ -402,20 +499,58 @@ class HexHybridNet(nn.Module):
             nn.Linear(d_policy_pair, defs.N_ROTS),
         )
 
+        if is_v2:
+            # Upgrade 1: Direction-aware place_rot (via GNN edge_msg) + src-conditioned move_head
+            self.place_edge_proj = nn.Linear(d_edge, d_policy_pair)
+            self.place_dir_head = nn.Linear(d_policy_pair, 1)
+
+            self.move_src_proj = nn.Linear(d_model, d_policy_pair)
+            self.move_cell_proj = nn.Linear(d_model, d_policy_pair)
+            self.move_edge_proj = nn.Linear(d_edge, d_policy_pair)
+            self.move_rot_head = nn.Sequential(
+                nn.Linear(d_policy_pair, d_policy_pair),
+                nn.GELU(),
+                nn.Linear(d_policy_pair, defs.N_ROTS),
+            )
+            self.move_dir_head = nn.Linear(d_policy_pair, 1)
+        else:
+            self.move_head = nn.Sequential(
+                nn.Linear(d_model, d_model // 2),
+                nn.GELU(),
+                nn.Linear(d_model // 2, defs.N_ROTS),
+            )
+
         # --- Value (WDL) + Aux Final HQ-HP Heads ---
         self.board_readout = nn.Sequential(
             nn.Linear(d_model, d_model),
             nn.GELU(),
         )
-        self.value_trunk = nn.Sequential(
-            nn.Linear(d_model * 5, d_model * 2),
-            nn.GELU(),
-            nn.Dropout(value_dropout),
-            nn.Linear(d_model * 2, d_model),
-            nn.GELU(),
-        )
-        self.wdl_head = nn.Linear(d_model, 3)
-        self.hq_hp_head = nn.Linear(d_model, 2)
+        if is_v2:
+            # Upgrade 2: Slim bottleneck Value Head + Board Attention Pooling + Direct Hand Pools
+            self.board_attn_scorer = nn.Linear(d_model, 1)
+            d_val = min(d_model, 128)
+            self.value_trunk = nn.Sequential(
+                nn.Linear(d_model * 7, d_val * 2),
+                nn.LayerNorm(d_val * 2),
+                nn.GELU(),
+                nn.Dropout(value_dropout),
+                nn.Linear(d_val * 2, d_val),
+                nn.LayerNorm(d_val),
+                nn.GELU(),
+                nn.Dropout(value_dropout * 0.5),
+            )
+            self.wdl_head = nn.Linear(d_val, 3)
+            self.hq_hp_head = nn.Linear(d_val, 2)
+        else:
+            self.value_trunk = nn.Sequential(
+                nn.Linear(d_model * 5, d_model * 2),
+                nn.GELU(),
+                nn.Dropout(value_dropout),
+                nn.Linear(d_model * 2, d_model),
+                nn.GELU(),
+            )
+            self.wdl_head = nn.Linear(d_model, 3)
+            self.hq_hp_head = nn.Linear(d_model, 2)
 
     def enable_cuda_graphs(
         self,
@@ -465,14 +600,22 @@ class HexHybridNet(nn.Module):
         ones_right = torch.ones((bsz, 2), dtype=torch.bool, device=device)
         key_valid = torch.cat((ones_left, my_hand_mask, opp_hand_mask, ones_right), dim=1)
 
-        for layer in self.layers:
-            seq = layer(seq, self.nbr_idx, self.valid_mask, self.seq_rel, key_valid)
+        last_edge_msg = None
+        last_idx = self.num_layers - 1
+        for i, layer in enumerate(self.layers):
+            if self.arch_version >= 2 and i == last_idx:
+                seq, last_edge_msg = layer(
+                    seq, self.nbr_idx, self.valid_mask, self.seq_rel, key_valid, return_edges=True
+                )
+            else:
+                seq = layer(seq, self.nbr_idx, self.valid_mask, self.seq_rel, key_valid)
 
         out = self.final_norm(seq)
 
         h_global = out[:, IDX_GLOBAL, :]
         h_cells = out[:, IDX_BOARD_START:IDX_BOARD_END, :]
         h_my_hand = out[:, IDX_MY_HAND_START:IDX_MY_HAND_END, :]
+        h_opp_hand = out[:, IDX_OPP_HAND_START:IDX_OPP_HAND_END, :]
         h_my_deck = out[:, IDX_MY_DECK, :]
         h_opp_deck = out[:, IDX_OPP_DECK, :]
 
@@ -480,12 +623,29 @@ class HexHybridNet(nn.Module):
         token_logits = self.token_head(h_my_hand).squeeze(-1)
         end_logit = self.end_head(h_global)
         cell_logits = self.cell_head(h_cells).squeeze(-1)
-        move_logits = self.move_head(h_cells).reshape(bsz, -1)
 
         ph = self.place_hand_proj(h_my_hand)
         pc = self.place_cell_proj(h_cells)
         pair = F.gelu(ph.unsqueeze(2) + pc.unsqueeze(1) + ph.unsqueeze(2) * pc.unsqueeze(1))
-        place_logits = self.place_rot_head(pair).reshape(bsz, -1)
+
+        if self.arch_version >= 2:
+            # Direction-aware placement rotation logits (pair x 6-dir neighbor edge messages)
+            pe = self.place_edge_proj(last_edge_msg)  # [B, 19, 6, d_pair]
+            pdir = F.gelu(pair.unsqueeze(3) + pe.unsqueeze(1) + pair.unsqueeze(3) * pe.unsqueeze(1))
+            place_logits = (self.place_rot_head(pair) + self.place_dir_head(pdir).squeeze(-1)).reshape(bsz, -1)
+
+            # Src-conditioned + direction-aware move logits (extracts h_src via TF_IS_SELECTED)
+            src_mask = board_feats[:, :, encode_full.TF_IS_SELECTED].unsqueeze(-1).to(h_cells.dtype)
+            h_src = (h_cells * src_mask).sum(dim=1, keepdim=True)  # [B, 1, d_model]
+            ms = self.move_src_proj(h_src)                         # [B, 1, d_pair]
+            mc = self.move_cell_proj(h_cells)                      # [B, 19, d_pair]
+            mpair = F.gelu(ms + mc + ms * mc)                      # [B, 19, d_pair]
+            me = self.move_edge_proj(last_edge_msg)                # [B, 19, 6, d_pair]
+            mdir = F.gelu(mpair.unsqueeze(2) + me + mpair.unsqueeze(2) * me)
+            move_logits = (self.move_rot_head(mpair) + self.move_dir_head(mdir).squeeze(-1)).reshape(bsz, -1)
+        else:
+            move_logits = self.move_head(h_cells).reshape(bsz, -1)
+            place_logits = self.place_rot_head(pair).reshape(bsz, -1)
 
         policy_logits = torch.cat(
             (discard_logits, token_logits, end_logit, cell_logits, move_logits, place_logits),
@@ -494,10 +654,25 @@ class HexHybridNet(nn.Module):
 
         br = self.board_readout(h_cells)
         br_mean = br.mean(dim=1)
-        br_max = br.max(dim=1).values
-        v_feat = self.value_trunk(
-            torch.cat((h_global, br_mean, br_max, h_my_deck, h_opp_deck), dim=-1)
-        )
+        if self.arch_version >= 2:
+            # Board Gated Attention Pool + masked hand pools
+            b_scores = self.board_attn_scorer(br).squeeze(-1).float()
+            b_weights = F.softmax(b_scores, dim=-1).to(br.dtype)
+            br_attn = torch.einsum("bn,bnc->bc", b_weights, br)
+
+            mh_w = my_hand_mask.unsqueeze(-1).to(h_cells.dtype)
+            oh_w = opp_hand_mask.unsqueeze(-1).to(h_cells.dtype)
+            h_mh_pool = (h_my_hand * mh_w).sum(dim=1) / mh_w.sum(dim=1).clamp(min=1.0)
+            h_oh_pool = (h_opp_hand * oh_w).sum(dim=1) / oh_w.sum(dim=1).clamp(min=1.0)
+
+            v_feat = self.value_trunk(
+                torch.cat((h_global, br_attn, br_mean, h_mh_pool, h_oh_pool, h_my_deck, h_opp_deck), dim=-1)
+            )
+        else:
+            br_max = br.max(dim=1).values
+            v_feat = self.value_trunk(
+                torch.cat((h_global, br_mean, br_max, h_my_deck, h_opp_deck), dim=-1)
+            )
         wdl_logits = self.wdl_head(v_feat)
         hq_hp_pred = self.hq_hp_head(v_feat)
 

@@ -66,7 +66,7 @@ CONTROLLER_CHOICES = (
 STAGE_BANNERS = {
     defs.STAGE_DISCARD: ("ODRZUCANIE: kliknij 1 żeton na ręce do odrzucenia", "#8C2D2D"),
     defs.STAGE_PLACE: ("FAZA AKCJI: LPM zagraj kafelek, PPM na ręce = odrzuć, kliknij jednostkę (Ruch) lub Zakończ (E)", "#1F3B5C"),
-    defs.STAGE_SELECT_TARGET: ("WYBÓR CELU: kliknij podświetloną wrogą jednostkę (Snajper / Granat)", "#7A3E12"),
+    defs.STAGE_SELECT_TARGET: ("WYBÓR CELU: kliknij podświetlone pole (Snajper / Granat / Bomba)", "#7A3E12"),
     defs.STAGE_MOVE_SRC: ("RUCH (1/2): kliknij własny żeton (jednostkę, moduł lub Sztab) do przesunięcia", "#1E5245"),
     defs.STAGE_MOVE_DST: ("RUCH (2/2): kliknij pole docelowe (kółko myszy / R / PPM = obrót)", "#1E5245"),
     defs.STAGE_PUSH_SRC: ("ODEPCHNIĘCIE (1/3): kliknij własny niezasieciowany żeton, który odpycha", "#6B4214"),
@@ -76,6 +76,7 @@ STAGE_BANNERS = {
     defs.STAGE_MEDIC_TARGET: ("MEDYK (obowiązkowy): kliknij ranną jednostkę/Sztab do uratowania", "#1B5E3C"),
     defs.STAGE_QM_CHOICE: ("BITWA — KWATERMISTRZ: kliknij kierunek konwersji ataku albo Pomiń (E)", "#4C2882"),
     defs.STAGE_MULLIGAN: ("PECHOWY DOCIĄG (same żetony akcji): kliknij rękę aby WYMIENIĆ całość, albo Pomiń (E) aby ZACHOWAĆ", "#7C2D12"),
+    defs.STAGE_CLOWN_CHOICE: ("BITWA — KLAUN: kliknij Klauna aby EKSPLODOWAĆ (1 rana wszystkim 6 sąsiadom), albo Pomiń (E) = normalny atak", "#A63A14"),
 }
 
 
@@ -90,7 +91,7 @@ def _discover_checkpoints() -> list[str]:
 class NeuroshimaGUI(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        self.title("Neuroshima Hex — Engine v3 (Hegemony & Borgo)")
+        self.title("Neuroshima Hex 3.0 — Engine v5 (Hegemony, Borgo, Moloch, Outpost)")
         self.geometry("1360x860")
         self.minsize(1160, 740)
         self.configure(bg=hex_draw.BG_MAIN)
@@ -901,7 +902,10 @@ class NeuroshimaGUI(tk.Tk):
         ht = np.empty(defs.N_CELLS, dtype=np.int8)
         hm = np.empty(defs.N_CELLS, dtype=np.int8)
         hq = np.empty(defs.N_CELLS, dtype=np.int8)
-        battle.compute_board_modifiers(cells, is_net, bm, br, bi, ht, hm, hq)
+        ea = np.empty(defs.N_CELLS, dtype=np.int8)
+        mo = np.empty(defs.N_CELLS, dtype=np.int8)
+        hr = np.empty(3, dtype=np.int8)
+        battle.compute_board_modifiers(cells, is_net, bm, br, bi, ht, hm, hq, ea, mo, hr)
 
         # Gather legal target highlights (hidden while battle animation plays)
         acts = g.legal_actions() if (not g.done and not is_anim) else np.empty((0, defs.ACTION_LEN), dtype=np.int8)
@@ -980,7 +984,9 @@ class NeuroshimaGUI(tk.Tk):
                 rot=rot, owner=owner, army_id=g.army(owner),
                 dmg=dmg, pending_dmg=int(pending[c]),
                 buff_m=int(bm[c]), buff_r=int(br[c]), buff_i=int(bi[c]),
+                extra_act=int(ea[c]),
                 is_netted=bool(is_net[c]),
+                is_hijacked=(int(mo[c]) != owner),
                 highlight_color=hl,
             )
 
@@ -1015,6 +1021,12 @@ class NeuroshimaGUI(tk.Tk):
                     xr, x, y = R * 0.42 * ov.get("scale", 1.0), ov["x"], ov["y"]
                     self.board_canvas.create_line(x - xr, y - xr, x + xr, y + xr, fill="#FF4D4F", width=5, capstyle=tk.ROUND)
                     self.board_canvas.create_line(x - xr, y + xr, x + xr, y - xr, fill="#FF4D4F", width=5, capstyle=tk.ROUND)
+                elif kind == "shockwave":
+                    rad = ov["r"]
+                    self.board_canvas.create_oval(
+                        ov["x"] - rad, ov["y"] - rad, ov["x"] + rad, ov["y"] + rad,
+                        outline=ov["color"], width=ov.get("width", 5),
+                    )
 
         if is_anim:
             return
@@ -1218,6 +1230,7 @@ class NeuroshimaGUI(tk.Tk):
             defs.STAGE_PUSH_DST,
             defs.STAGE_MEDIC_PICK,
             defs.STAGE_MEDIC_TARGET,
+            defs.STAGE_CLOWN_CHOICE,
         ):
             act = cell_action(c)
             if g.check_action(act) is None:
@@ -1301,6 +1314,22 @@ class NeuroshimaGUI(tk.Tk):
                     }
                 )
                 i += 1
+            elif ev in (defs.EV_EXPLOSION, defs.EV_BOMB):
+                src_c = int(log_slice[i, 2])
+                targets: list[int] = []
+                while i < n and int(log_slice[i, 0]) == ev and int(log_slice[i, 1]) == rnd and int(log_slice[i, 2]) == src_c:
+                    targets.append(int(log_slice[i, 4]))
+                    i += 1
+                steps.append(
+                    {
+                        "type": "blast",
+                        "ev": ev,
+                        "rnd": rnd,
+                        "src": src_c,
+                        "targets": targets,
+                        "dur": 0.62,
+                    }
+                )
             elif ev == defs.EV_MEDIC:
                 steps.append(
                     {
@@ -1399,6 +1428,9 @@ class NeuroshimaGUI(tk.Tk):
         if stype == "attack":
             ev_lbl = "MELEE" if step["ev"] == defs.EV_HIT else ("RANGED" if step["ev"] == defs.EV_HIT_RANGED else "PIERCE")
             btxt += f"   |   {ev_lbl}: pole {step['src']} → pole {step['dst']} (-{step['dmg']} HP)"
+        elif stype == "blast":
+            lbl_b = "EKSPLOZJA KLAUNA" if step["ev"] == defs.EV_EXPLOSION else "BOMBA (NALOT)"
+            btxt = f"💥  {lbl_b} — centrum: pole {step['src']} ({len(step['targets'])} trafień)"
         elif stype == "medic":
             btxt += f"   |   MEDYK (pole {step['medic']}) ratuje pole {step['saved']}!"
         elif stype == "deaths":
@@ -1469,6 +1501,36 @@ class NeuroshimaGUI(tk.Tk):
                         "size": 20,
                     }
                 )
+
+        elif stype == "blast":
+            src = step["src"]
+            targets = step["targets"]
+            sx, sy = self._cell_centers[src]
+            col = "#FF7A2F" if step["ev"] == defs.EV_EXPLOSION else "#FF4D4F"
+            flashes[src] = "#FFD166"
+            overlays.append({"kind": "shockwave", "x": sx, "y": sy, "r": self._board_radius * (0.3 + 1.9 * p), "color": col, "width": 6})
+            if p >= 0.30:
+                if not self._anim_hit_applied:
+                    self._anim_hit_applied = True
+                    if self._anim_pending is not None:
+                        for tc in targets:
+                            self._anim_pending[tc] = min(127, int(self._anim_pending[tc]) + 1)
+                shake_p = (p - 0.30) / 0.70
+                amp = self._board_radius * 0.16 * (1.0 - shake_p)
+                for tc in targets:
+                    tx, ty = self._cell_centers[tc]
+                    offsets[tc] = (math.sin(shake_p * 5.0 * math.pi) * amp, math.cos(shake_p * 4.0 * math.pi) * amp * 0.45)
+                    flashes[tc] = col
+                    overlays.append(
+                        {
+                            "kind": "float_text",
+                            "x": tx,
+                            "y": ty - self._board_radius * (0.25 + 0.50 * shake_p),
+                            "text": "-1",
+                            "color": "#FFD166",
+                            "size": 18,
+                        }
+                    )
 
         elif stype == "medic":
             med = step["medic"]

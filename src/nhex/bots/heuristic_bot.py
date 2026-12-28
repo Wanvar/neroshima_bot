@@ -26,24 +26,30 @@ from ..tiles import (
     ATTACK_ROT,
     CAT_MODULE,
     CATEGORY,
+    HAS_ENEMY_INIT,
+    HAS_EXTRA_ACT,
     HAS_MEDIC,
     HAS_MOD_INIT,
     HAS_MOD_MELEE,
     HAS_MOD_RANGED,
     HAS_NET,
     HAS_QM,
+    HAS_SCOPER,
     HAS_SHIELD,
     HAS_TRANSPORT,
     HP,
     INIT_MASK,
+    IS_CLOWN,
     IS_HQ,
     IS_MOBILE,
+    IS_RECON,
     IS_TOKEN,
     NET_ROT,
     PIERCING_ROT,
     RANGED_ROT,
     SHIELD_ROT,
     T_BATTLE,
+    T_BOMB,
     T_GRENADE,
     T_MOVE,
     T_PUSH_BACK,
@@ -69,6 +75,8 @@ def _build_tile_static_value() -> np.ndarray:
         if IS_TOKEN[t]:
             if t == T_BATTLE:
                 vals[t] = 2.8
+            elif t == T_BOMB:
+                vals[t] = 3.5
             elif t == T_GRENADE:
                 vals[t] = 3.2
             elif t == T_SNIPER:
@@ -99,6 +107,10 @@ def _build_tile_static_value() -> np.ndarray:
                 + 2.0 * float(HAS_TRANSPORT[t])
                 + 2.2 * float(HAS_MEDIC[t])
                 + 1.2 * float(HAS_QM[t])
+                + 2.2 * float(HAS_EXTRA_ACT[t])
+                + 1.8 * float(HAS_ENEMY_INIT[t])
+                + 1.6 * float(HAS_SCOPER[t])
+                + 1.5 * float(IS_RECON[t])
             )
         vals[t] = (
             1.1 * hp
@@ -108,6 +120,7 @@ def _build_tile_static_value() -> np.ndarray:
             + 1.45 * net_sum
             + 0.35 * shield_sum
             + 0.65 * float(IS_MOBILE[t])
+            + 1.20 * float(IS_CLOWN[t])
             + 0.35 * max_init
             + 0.65 * (n_inits - 1.0)
             + mod_val

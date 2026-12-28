@@ -797,6 +797,7 @@ def compute_az_loss(
     policy_mask: torch.Tensor | None = None,    # float32[B] (1.0=train policy, 0.0=value-only fast cap)
     value_weight: float = 1.0,
     hq_weight: float = 0.5,
+    wdl_label_smoothing: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     logits = output.policy_logits.float()
     if legal_mask is not None:
@@ -816,7 +817,7 @@ def compute_az_loss(
 
     wdl_logits = output.wdl_logits.float()
     if target_wdl.ndim == 1:
-        wdl_loss = F.cross_entropy(wdl_logits, target_wdl.long())
+        wdl_loss = F.cross_entropy(wdl_logits, target_wdl.long(), label_smoothing=float(wdl_label_smoothing))
     else:
         wdl_log_p = F.log_softmax(wdl_logits, dim=-1)
         wdl_loss = -(target_wdl.float() * wdl_log_p).sum(dim=-1).mean()

@@ -32,7 +32,7 @@ class GumbelConfig:
     num_simulations: int = 32
     max_considered_actions: int = 16
     c_visit: float = 50.0
-    c_scale: float = 1.0
+    c_scale: float = 0.25   # scaled for Q in [-1, 1] (balances sigma(Q) vs prior_logits)
     score_weight: float = 0.05
     add_gumbel_noise: bool = True
     gumbel_scale: float = 1.0

@@ -472,6 +472,8 @@ def train_on_buffer(
     scaler: torch.amp.GradScaler | None,
     use_c6_aug: bool = True,
     recency_power: float = 0.75,
+    value_weight: float = 0.75,
+    wdl_label_smoothing: float = 0.05,
 ) -> dict[str, float]:
     model.train()
     acc = {"loss": 0.0, "policy_loss": 0.0, "wdl_loss": 0.0, "hq_loss": 0.0}
@@ -501,6 +503,8 @@ def train_on_buffer(
                 target_hq,
                 legal_mask=legal_mask,
                 policy_mask=pol_mask,
+                value_weight=value_weight,
+                wdl_label_smoothing=wdl_label_smoothing,
             )
 
         if scaler is not None:
@@ -708,6 +712,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--min-lr", type=float, default=8e-5)
     p.add_argument("--weight-decay", type=float, default=1e-4)
+    p.add_argument("--value-weight", type=float, default=0.75, help="WDL value loss weight (reduces value overfit)")
+    p.add_argument("--wdl-label-smoothing", type=float, default=0.05, help="WDL label smoothing (prevents overconfident |v|>0.9)")
     p.add_argument("--ema-decay", type=float, default=0.70, help="Actor EMA decay per iteration (0=always latest)")
     p.add_argument("--no-c6-aug", action="store_true")
     p.add_argument("--no-cuda-graphs", action="store_true")
@@ -893,7 +899,8 @@ def main() -> None:
         log(f"Gumbel AlphaZero Self-Play (EMA + FIFO Recency) | run_dir = {run_dir.resolve()}")
         log(
             f"Model: {n_params:,} params | cuda_graphs={not args.no_cuda_graphs and device.type == 'cuda'} | "
-            f"C6_aug={not args.no_c6_aug} | ema_decay={args.ema_decay} | recency={args.recency_power}"
+            f"C6_aug={not args.no_c6_aug} | ema_decay={args.ema_decay} | recency={args.recency_power} | "
+            f"val_w={args.value_weight} wdl_ls={args.wdl_label_smoothing} c_scale={full_cfg.c_scale}"
         )
         log(
             f"SelfPlay: iters={start_iter}..{args.iterations}, warmup={args.warmup_games}g, games/iter={args.games_per_iter}, "
@@ -1011,6 +1018,8 @@ def main() -> None:
                 scaler=scaler,
                 use_c6_aug=not args.no_c6_aug,
                 recency_power=args.recency_power,
+                value_weight=args.value_weight,
+                wdl_label_smoothing=args.wdl_label_smoothing,
             )
             scheduler.step()
             tr_sec = time.perf_counter() - t_tr

@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -39,6 +40,7 @@ from ..engine import rules, state as est
 from ..mcts.gumbel import GumbelConfig, gumbel_search_batch
 from ..models.compat import engine_metadata, inspect_checkpoint
 from ..models.hex_hybrid_net import HexHybridNet, MODEL_PRESETS, compute_az_loss, get_model_preset
+from .async_eval import AsyncEvaluatorClient
 from .aux_targets import (
     augment_batch_c6_with_aux,
     compute_battle_aux_batch,
@@ -699,7 +701,7 @@ def _save_training_checkpoint(
     total_iterations: int,
     model: HexHybridNet,
     actor_model: HexHybridNet,
-    best_model: HexHybridNet,
+    best_model: HexHybridNet | None,
     optimizer: torch.optim.Optimizer,
     scheduler: torch.optim.lr_scheduler.LRScheduler,
     scaler: torch.amp.GradScaler | None,
@@ -709,15 +711,22 @@ def _save_training_checkpoint(
     best_s3_score: float,
     keep_snapshot: bool = False,
     use_shards: bool = True,
+    best_ckpt_path: Path | None = None,
 ) -> Path:
     meta = engine_metadata()
+    if best_model is not None:
+        best_sd = best_model.state_dict()
+    elif best_ckpt_path is not None and best_ckpt_path.exists():
+        best_sd = torch.load(best_ckpt_path, map_location="cpu", weights_only=False)["model_state_dict"]
+    else:
+        best_sd = actor_model.state_dict()
     payload = {
         "format": "nhex_selfplay_resume_v2",
         "iteration": int(iteration),
         "total_iterations": int(total_iterations),
         "model_state_dict": model.state_dict(),
         "actor_state_dict": actor_model.state_dict(),
-        "best_state_dict": best_model.state_dict(),
+        "best_state_dict": best_sd,
         "optimizer_state_dict": optimizer.state_dict(),
         "scheduler_state_dict": scheduler.state_dict(),
         "scaler_state_dict": scaler.state_dict() if scaler is not None else None,
@@ -829,6 +838,19 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--eval-games", type=int, default=32)
     p.add_argument("--eval-sims", type=int, default=24)
     p.add_argument("--promote-threshold", type=float, default=0.51)
+    p.add_argument(
+        "--anchor-checkpoint",
+        type=str,
+        default="",
+        help="Optional frozen anchor checkpoint (.pt) replacing SearchBot(d=2) in evaluation",
+    )
+    p.add_argument(
+        "--async-eval",
+        action="store_true",
+        help="Run candidate evaluation in a persistent GIL-free child process with bounded LIFO queue",
+    )
+    p.add_argument("--eval-threads", type=int, default=2, help="CPU/Numba thread cap for async evaluator")
+    p.add_argument("--eval-queue-size", type=int, default=4, help="Bounded LIFO queue capacity (3..5)")
     return p.parse_args()
 
 
@@ -859,11 +881,14 @@ def main() -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     log_mode = "a" if (resume_ckpt is not None and (run_dir / "train.log").exists()) else "w"
     log_f = (run_dir / "train.log").open(log_mode, encoding="utf-8", buffering=1)
+    log_lock = threading.Lock()
+    async_eval: AsyncEvaluatorClient | None = None
 
     def log(msg: str) -> None:
-        print(msg, flush=True)
-        log_f.write(msg + "\n")
-        log_f.flush()
+        with log_lock:
+            print(msg, flush=True)
+            log_f.write(msg + "\n")
+            log_f.flush()
 
     try:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -893,19 +918,30 @@ def main() -> None:
 
         # Continuous EMA actor generates self-play games (avoids 30-game gating stalls!)
         actor_model = HexHybridNet(**model_config).to(device)
-        best_model = HexHybridNet(**model_config).to(device)
+        best_model: HexHybridNet | None = None if args.async_eval else HexHybridNet(**model_config).to(device)
+        anchor_model_sync: HexHybridNet | None = None
         if resume_ckpt is not None:
             actor_model.load_state_dict(resume_ckpt["actor_state_dict"], strict=True)
-            best_model.load_state_dict(resume_ckpt["best_state_dict"], strict=True)
+            if best_model is not None:
+                best_model.load_state_dict(resume_ckpt["best_state_dict"], strict=True)
         else:
             actor_model.load_state_dict(model.state_dict())
-            best_model.load_state_dict(model.state_dict())
+            if best_model is not None:
+                best_model.load_state_dict(model.state_dict())
         actor_model.eval()
-        best_model.eval()
+        if best_model is not None:
+            best_model.eval()
+
+        if not args.async_eval and args.anchor_checkpoint:
+            anchor_model_sync, _ = load_hex_hybrid_checkpoint(args.anchor_checkpoint, device=device, verify=True)
+            anchor_model_sync.eval()
 
         if not args.no_cuda_graphs and device.type == "cuda":
             actor_model.enable_cuda_graphs()
-            best_model.enable_cuda_graphs()
+            if best_model is not None:
+                best_model.enable_cuda_graphs(buckets=(1, 4, 8, 16, 32, 64))
+            if anchor_model_sync is not None:
+                anchor_model_sync.enable_cuda_graphs(buckets=(1, 4, 8, 16, 32, 64))
 
         optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
         lr_horizon = args.lr_schedule_iters if args.lr_schedule_iters > 0 else args.iterations
@@ -986,7 +1022,7 @@ def main() -> None:
         if resume_ckpt is None:
             torch.save(
                 {
-                    "model_state_dict": best_model.state_dict(),
+                    "model_state_dict": actor_model.state_dict(),
                     "model_config": model_config,
                     "engine_meta": engine_metadata(),
                     "iteration": 0,
@@ -1001,6 +1037,33 @@ def main() -> None:
                         "vs_heur", "vs_search2", "vs_search3", "vs_best",
                     ]
                 )
+        elif not best_ckpt_path.exists():
+            torch.save(
+                {
+                    "model_state_dict": resume_ckpt["best_state_dict"],
+                    "model_config": model_config,
+                    "engine_meta": engine_metadata(),
+                    "iteration": int(resume_ckpt["iteration"]),
+                },
+                best_ckpt_path,
+            )
+
+        initial_best_s3 = float(resume_ckpt.get("best_s3_score", 0.0)) if resume_ckpt is not None else 0.0
+        if args.async_eval:
+            async_eval = AsyncEvaluatorClient(
+                run_dir=run_dir,
+                best_ckpt_path=best_ckpt_path,
+                eval_games=args.eval_games,
+                eval_sims=args.eval_sims,
+                max_considered=min(12, args.max_considered),
+                promote_threshold=args.promote_threshold,
+                anchor_checkpoint=args.anchor_checkpoint,
+                eval_threads=args.eval_threads,
+                queue_size=args.eval_queue_size,
+                use_cuda_graphs=not args.no_cuda_graphs,
+                initial_best_s3=initial_best_s3,
+                log_fn=log,
+            )
 
         n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
         log("=" * 84)
@@ -1016,27 +1079,54 @@ def main() -> None:
             f"fast={args.fast_simulations}s, window={args.min_window:,}->{args.buffer_capacity:,} (a={args.window_alpha}), "
             f"gumbel={args.gumbel_scale}/{args.gumbel_late_scale}/{args.gumbel_final_scale}, shards={use_shards}"
         )
+        mid_label = "Anchor" if args.anchor_checkpoint else "S2"
+        log(
+            f"Eval: every={args.eval_every}it, games={args.eval_games}g@{args.eval_sims}s, "
+            f"async={args.async_eval} (thr={args.eval_threads}, lifo={args.eval_queue_size}), "
+            f"mid={mid_label}" + (f" ({args.anchor_checkpoint})" if args.anchor_checkpoint else "")
+        )
         log("=" * 84)
 
         if resume_ckpt is None:
-            # Iter 0 baseline Arena measurement on fixed seeds
-            base_bot = EndgameSolverWrapper(
-                GumbelMCTSBot(
-                    best_model,
-                    device=device,
-                    num_simulations=args.eval_sims,
-                    max_considered_actions=min(12, args.max_considered),
-                    name="AZ-it0",
-                ),
-                name="AZ-it0+S",
-            )
-            b_h = play_match_batched(base_bot, HeuristicBot(), n_games=args.eval_games, seed=9000)
-            b_s2 = play_match_batched(base_bot, SearchBot(depth=2, beam_width=10), n_games=args.eval_games, seed=9500)
-            b_s3 = play_match_batched(base_bot, SearchBot(depth=3, beam_width=8), n_games=args.eval_games, seed=9700)
-            log(
-                f"[Iter 00/{args.iterations:02d}] Baseline Arena ({args.eval_games}g) -> "
-                f"vsH={b_h.score_a*100:5.1f}% | vsS2={b_s2.score_a*100:5.1f}% | vsS3={b_s3.score_a*100:5.1f}%"
-            )
+            if async_eval is not None:
+                # Run Iter 0 baseline asynchronously in parallel with the warmup games!
+                async_eval.submit(0, best_ckpt_path, is_baseline=True, delete_after=False)
+                best_s3_score = 0.0
+            else:
+                # Iter 0 baseline Arena measurement on fixed seeds (sync mode)
+                assert best_model is not None
+                base_bot = EndgameSolverWrapper(
+                    GumbelMCTSBot(
+                        best_model,
+                        device=device,
+                        num_simulations=args.eval_sims,
+                        max_considered_actions=min(12, args.max_considered),
+                        name="AZ-it0",
+                    ),
+                    name="AZ-it0+S",
+                )
+                mid_opp = (
+                    EndgameSolverWrapper(
+                        GumbelMCTSBot(
+                            anchor_model_sync,
+                            device=device,
+                            num_simulations=args.eval_sims,
+                            max_considered_actions=min(12, args.max_considered),
+                            name="Anchor",
+                        ),
+                        name="Anchor+S",
+                    )
+                    if anchor_model_sync is not None
+                    else SearchBot(depth=2, beam_width=10)
+                )
+                b_h = play_match_batched(base_bot, HeuristicBot(), n_games=args.eval_games, seed=9000)
+                b_mid = play_match_batched(base_bot, mid_opp, n_games=args.eval_games, seed=9500)
+                b_s3 = play_match_batched(base_bot, SearchBot(depth=3, beam_width=8), n_games=args.eval_games, seed=9700)
+                log(
+                    f"[Iter 00/{args.iterations:02d}] Baseline Arena ({args.eval_games}g) -> "
+                    f"vsH={b_h.score_a*100:5.1f}% | vs{mid_label}={b_mid.score_a*100:5.1f}% | vsS3={b_s3.score_a*100:5.1f}%"
+                )
+                best_s3_score = b_s3.score_a
 
             # Pre-populate ReplayBuffer with pure on-policy self-play games before Iter 1
             if args.warmup_games > 0:
@@ -1073,10 +1163,8 @@ def main() -> None:
                     f"{buffer.size:,} samples in {w_stats['sec']:.1f}s ({w_stats['games_per_min']:.0f} g/min) | "
                     f"draws={w_stats['draw_rate']*100:.1f}% HegVsBor={w_stats['heg_vs_bor_rate']*100:.0f}%{w_shard_note}"
                 )
-
-            best_s3_score = b_s3.score_a
         else:
-            best_s3_score = float(resume_ckpt.get("best_s3_score", 0.0))
+            best_s3_score = initial_best_s3
 
         for it in range(start_iter, args.iterations + 1):
             sp_stats = generate_selfplay_games(
@@ -1158,71 +1246,103 @@ def main() -> None:
 
             vs_heur = vs_s2 = vs_s3 = vs_best = float("nan")
             promoted = False
+            eval_queued_tag = ""
             if it % args.eval_every == 0 or it == args.iterations:
-                cand_bot = EndgameSolverWrapper(
-                    GumbelMCTSBot(
-                        actor_model,
-                        device=device,
-                        num_simulations=args.eval_sims,
-                        max_considered_actions=min(12, args.max_considered),
-                        name=f"AZ-ema{it}",
-                    ),
-                    name=f"AZ-ema{it}+S",
-                )
-                best_bot = EndgameSolverWrapper(
-                    GumbelMCTSBot(
-                        best_model,
-                        device=device,
-                        num_simulations=args.eval_sims,
-                        max_considered_actions=min(12, args.max_considered),
-                        name="AZ-best",
-                    ),
-                    name="AZ-best+S",
-                )
-                r_h = play_match_batched(cand_bot, HeuristicBot(), n_games=args.eval_games, seed=9000)
-                r_s2 = play_match_batched(cand_bot, SearchBot(depth=2, beam_width=10), n_games=args.eval_games, seed=9500)
-                r_s3 = play_match_batched(cand_bot, SearchBot(depth=3, beam_width=8), n_games=args.eval_games, seed=9700)
-                r_b = play_match_batched(cand_bot, best_bot, n_games=args.eval_games, seed=9900 + it * 31)
-                vs_heur = r_h.score_a * 100.0
-                vs_s2 = r_s2.score_a * 100.0
-                vs_s3 = r_s3.score_a * 100.0
-                vs_best = r_b.score_a * 100.0
-
-                if r_s3.score_a > best_s3_score:
-                    best_s3_score = r_s3.score_a
+                if async_eval is not None:
+                    cand_snap = run_dir / f".eval_cand_it{it:04d}.pt"
+                    tmp_snap = run_dir / f".eval_cand_it{it:04d}.tmp.pt"
                     torch.save(
                         {
-                            "model_state_dict": actor_model.state_dict(),
+                            "model_state_dict": {k: v.detach().cpu() for k, v in actor_model.state_dict().items()},
                             "model_config": model_config,
                             "engine_meta": engine_metadata(),
                             "iteration": it,
-                            "vs_s3": vs_s3,
                         },
-                        run_dir / "best_vs_s3.pt",
+                        tmp_snap,
                     )
+                    tmp_snap.replace(cand_snap)
+                    async_eval.submit(it, cand_snap, is_baseline=False, delete_after=True)
+                    eval_queued_tag = f" | [async_eval queued q={async_eval.queue.qsize()}]"
+                else:
+                    assert best_model is not None
+                    cand_bot = EndgameSolverWrapper(
+                        GumbelMCTSBot(
+                            actor_model,
+                            device=device,
+                            num_simulations=args.eval_sims,
+                            max_considered_actions=min(12, args.max_considered),
+                            name=f"AZ-ema{it}",
+                        ),
+                        name=f"AZ-ema{it}+S",
+                    )
+                    best_bot = EndgameSolverWrapper(
+                        GumbelMCTSBot(
+                            best_model,
+                            device=device,
+                            num_simulations=args.eval_sims,
+                            max_considered_actions=min(12, args.max_considered),
+                            name="AZ-best",
+                        ),
+                        name="AZ-best+S",
+                    )
+                    mid_opp = (
+                        EndgameSolverWrapper(
+                            GumbelMCTSBot(
+                                anchor_model_sync,
+                                device=device,
+                                num_simulations=args.eval_sims,
+                                max_considered_actions=min(12, args.max_considered),
+                                name="Anchor",
+                            ),
+                            name="Anchor+S",
+                        )
+                        if anchor_model_sync is not None
+                        else SearchBot(depth=2, beam_width=10)
+                    )
+                    r_h = play_match_batched(cand_bot, HeuristicBot(), n_games=args.eval_games, seed=9000)
+                    r_s2 = play_match_batched(cand_bot, mid_opp, n_games=args.eval_games, seed=9500)
+                    r_s3 = play_match_batched(cand_bot, SearchBot(depth=3, beam_width=8), n_games=args.eval_games, seed=9700)
+                    r_b = play_match_batched(cand_bot, best_bot, n_games=args.eval_games, seed=9900 + it * 31)
+                    vs_heur = r_h.score_a * 100.0
+                    vs_s2 = r_s2.score_a * 100.0
+                    vs_s3 = r_s3.score_a * 100.0
+                    vs_best = r_b.score_a * 100.0
 
-                if r_b.score_a >= args.promote_threshold:
-                    best_model.load_state_dict(actor_model.state_dict())
-                    best_model.eval()
-                    torch.save(
-                        {
-                            "model_state_dict": best_model.state_dict(),
-                            "model_config": model_config,
-                            "engine_meta": engine_metadata(),
-                            "iteration": it,
-                            "vs_h": vs_heur,
-                            "vs_s2": vs_s2,
-                            "vs_s3": vs_s3,
-                        },
-                        best_ckpt_path,
-                    )
-                    promoted = True
+                    if r_s3.score_a > best_s3_score:
+                        best_s3_score = r_s3.score_a
+                        torch.save(
+                            {
+                                "model_state_dict": actor_model.state_dict(),
+                                "model_config": model_config,
+                                "engine_meta": engine_metadata(),
+                                "iteration": it,
+                                "vs_s3": vs_s3,
+                            },
+                            run_dir / "best_vs_s3.pt",
+                        )
+
+                    if r_b.score_a >= args.promote_threshold:
+                        best_model.load_state_dict(actor_model.state_dict())
+                        best_model.eval()
+                        torch.save(
+                            {
+                                "model_state_dict": best_model.state_dict(),
+                                "model_config": model_config,
+                                "engine_meta": engine_metadata(),
+                                "iteration": it,
+                                "vs_h": vs_heur,
+                                "vs_s2": vs_s2,
+                                "vs_s3": vs_s3,
+                            },
+                            best_ckpt_path,
+                        )
+                        promoted = True
 
             promo_tag = " *PROMOTED*" if promoted else ""
             eval_str = (
-                f" | vsH={vs_heur:4.1f}% vsS2={vs_s2:4.1f}% vsS3={vs_s3:4.1f}% vsBest={vs_best:4.1f}%{promo_tag}"
+                f" | vsH={vs_heur:4.1f}% vs{mid_label}={vs_s2:4.1f}% vsS3={vs_s3:4.1f}% vsBest={vs_best:4.1f}%{promo_tag}"
                 if not np.isnan(vs_heur)
-                else ""
+                else eval_queued_tag
             )
             log(
                 f"[Iter {it:02d}/{args.iterations:02d}] "
@@ -1257,6 +1377,7 @@ def main() -> None:
                 )
 
             if (args.save_state_every > 0 and it % args.save_state_every == 0) or it == args.iterations:
+                cur_best_s3 = async_eval.get_best_s3_score() if async_eval is not None else best_s3_score
                 manifest_p = _save_training_checkpoint(
                     run_dir=run_dir,
                     iteration=it,
@@ -1270,15 +1391,20 @@ def main() -> None:
                     buffer=buffer,
                     train_rng=train_rng,
                     model_config=model_config,
-                    best_s3_score=best_s3_score,
+                    best_s3_score=cur_best_s3,
                     keep_snapshot=(it % max(10, args.save_state_every * 2) == 0 or it == args.iterations),
                     use_shards=use_shards,
+                    best_ckpt_path=best_ckpt_path,
                 )
                 log(
                     f"  [ckpt] Saved resumable training state -> {manifest_p.name} "
                     f"(iter={it}, win={buffer.active_window_size():,}, total={buffer.total_added:,})"
                 )
     finally:
+        if async_eval is not None:
+            log("[AsyncEval] Waiting for remaining evaluation(s) to finish cleanly...")
+            async_eval.flush_and_close()
+            log("[AsyncEval] Worker shut down cleanly.")
         log_f.close()
 
 

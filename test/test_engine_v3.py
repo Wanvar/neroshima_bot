@@ -757,6 +757,27 @@ def test_11_moloch_bomb_clown_gauss_mother():
     _set_hand(g_mo, defs.OWNER_P1, ["battle"])
     g_mo.step(token_action(0))
     assert g_mo.hq_hp(2) == 17, f"Stormtrooper + Mother must fire 3 times (init 2,1,0 -> 3 dmg)! hp={g_mo.hq_hp(2)}"
+
+    # E. Verify fresh Numba JIT uses updated Moloch star modules, Juggernaut shields & Hunter-Killer!
+    g_st = _make_play_state(army1=defs.ARMY_MOLOCH, army2=defs.ARMY_OUTPOST)
+    _put(g_st, 9, "mol_hq", defs.OWNER_P1)                   # d0 from 14 -> 9
+    _put(g_st, 14, "mol_scout", defs.OWNER_P1, rot=0)        # star d0,d2,d4 -> connects d0->9!
+    _, _, _, bi0, *_ = _run_mods(g_st.cells)
+    assert bi0[9] == 1, f"mol_scout rot=0 must buff Moloch HQ +1I! got bi={bi0[9]}"
+    g_st.cells[14, defs.COL_ROT] = 1                         # star d1,d3,d5 -> does NOT connect d0->9!
+    _, _, _, bi1, *_ = _run_mods(g_st.cells)
+    assert bi1[9] == 0, f"mol_scout rot=1 must NOT connect d0->9 (stale Numba cache check)! got bi={bi1[9]}"
+    # Verify Outpost Mobile Armor shoots LEFT (d5) of melee (d0)!
+    g_ma = _make_play_state(army1=defs.ARMY_OUTPOST, army2=defs.ARMY_BORGO)
+    _put(g_ma, 18, "out_hq", defs.OWNER_P1)
+    _put(g_ma, 0, "bor_hq", defs.OWNER_P2)
+    _put(g_ma, 9, "out_mobile_armor", defs.OWNER_P1, rot=0)  # melee d0(4), ranged d5(6)
+    _put(g_ma, 6, "bor_mutant", defs.OWNER_P2, rot=3)        # at d5 from 9 -> MUST be shot by Mobile Armor!
+    _put(g_ma, 7, "bor_mutant", defs.OWNER_P2, rot=3)        # at d1 from 9 -> MUST NOT be hit!
+    _set_hand(g_ma, defs.OWNER_P1, ["battle"])
+    g_ma.step(token_action(0))
+    assert g_ma.cells[6, defs.COL_TYPE] == defs.T_NONE, "Mobile Armor ranged (d5, left of melee) must kill cell 6!"
+    assert g_ma.cells[7, defs.COL_TYPE] == TILE_ID["bor_mutant"], "Mobile Armor must NOT shoot right (d1 -> cell 7)!"
     print("[PASS] 11. Moloch: Bomb (7-inner, no-HQ, inside/outside Medics), Clown (explode vs normal + C6), Gauss, Mother")
 
 

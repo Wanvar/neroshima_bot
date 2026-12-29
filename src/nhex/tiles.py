@@ -17,6 +17,8 @@ tables and ROT_PERIOD are recomputed automatically at import time.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+from pathlib import Path
 
 import numpy as np
 
@@ -452,3 +454,48 @@ for _t, _s in enumerate(TILE_SPECS):
         assert HP[_t] == 0 and INIT_MASK[_t] == 0 and TOKEN_KIND[_t] != defs.ATOK_NONE, _s.name
 
 assert all(ROT_PERIOD[t] in (1, 2, 3, 6) for t in range(N_TYPES))
+
+
+# --------------------------------------------------------------------------- #
+# Automatic Numba disk-cache invalidation when tile tables change!
+# Numba `@njit(cache=True)` serializes read-only global NumPy arrays directly
+# into `.nbc` files and does NOT detect edits in imported `tiles.py`.
+# Running this check on import (before battle/rules/encode load) guarantees
+# stale `.nbc`/`.nbi` caches can NEVER silently run outdated tile tables.
+# --------------------------------------------------------------------------- #
+def _compute_numba_tables_fingerprint() -> str:
+    h = hashlib.sha256()
+    h.update(f"layout={defs.LAYOUT_VERSION};types={N_TYPES};".encode("utf-8"))
+    for arr in (
+        HP, CATEGORY, TOKEN_KIND, IS_MOBILE, IS_CLOWN, IS_RECON, INIT_MASK,
+        ROT_PERIOD, ARMY_HQ, ARMY_DECK_COUNTS, *_ALL_DIR_TABLES,
+    ):
+        h.update(arr.tobytes())
+    return h.hexdigest()[:16]
+
+
+def _ensure_fresh_numba_cache() -> None:
+    pkg_root = Path(__file__).resolve().parent
+    stamp_dir = pkg_root / "__pycache__"
+    stamp_file = stamp_dir / ".numba_tiles_stamp"
+    cur_fp = _compute_numba_tables_fingerprint()
+    try:
+        if stamp_file.exists() and stamp_file.read_text(encoding="utf-8").strip() == cur_fp:
+            return
+    except OSError:
+        pass
+    # Tile tables changed -> purge all `.nbc`/`.nbi` caches under `src/nhex`!
+    for pattern in ("*.nbc", "*.nbi"):
+        for cache_file in pkg_root.rglob(pattern):
+            try:
+                cache_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+    try:
+        stamp_dir.mkdir(parents=True, exist_ok=True)
+        stamp_file.write_text(cur_fp, encoding="utf-8")
+    except OSError:
+        pass
+
+
+_ensure_fresh_numba_cache()

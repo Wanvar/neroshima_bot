@@ -39,6 +39,11 @@ from ..engine import rules, state as est
 from ..mcts.gumbel import GumbelConfig, gumbel_search_batch
 from ..models.compat import engine_metadata, inspect_checkpoint
 from ..models.hex_hybrid_net import HexHybridNet, MODEL_PRESETS, compute_az_loss, get_model_preset
+from .aux_targets import (
+    augment_batch_c6_with_aux,
+    compute_battle_aux_batch,
+    compute_game_st_and_opp,
+)
 from .shards import katago_window_size, load_shards_concat, save_shard
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -65,6 +70,13 @@ class ReplayBuffer:
         self.hq_hp = np.empty((capacity, 2), dtype=np.float32)
         self.legal_masks = np.empty((capacity, encode_full.POLICY_SIZE), dtype=np.bool_)
         self.policy_mask = np.empty(capacity, dtype=np.float32)
+        # v3 training-only auxiliary targets (0.0% inference cost)
+        self.battle_occ = np.zeros((capacity, defs.N_CELLS), dtype=np.uint8)
+        self.battle_surv = np.zeros((capacity, defs.N_CELLS), dtype=np.uint8)
+        self.battle_hq_dmg = np.zeros((capacity, 2), dtype=np.float32)
+        self.short_term_v = np.zeros(capacity, dtype=np.float32)
+        self.opp_next_act = np.full(capacity, -1, dtype=np.int16)
+        self.opp_next_valid = np.zeros(capacity, dtype=np.uint8)
         self.size = 0
         self.cursor = 0
         self.total_added = 0
@@ -91,6 +103,8 @@ class ReplayBuffer:
         winner: int,
         hp1_norm: float,
         hp2_norm: float,
+        game_root_vals: list[float] | None = None,
+        game_action_idxs: list[int] | None = None,
     ) -> int:
         n = len(game_states)
         if n == 0:
@@ -98,6 +112,15 @@ class ReplayBuffer:
 
         states_arr = np.stack(game_states, axis=0)
         masks_arr = encode_full.legal_policy_masks_batch(states_arr)
+        occ_arr, surv_arr, bhq_arr = compute_battle_aux_batch(states_arr)
+        if game_root_vals is not None and game_action_idxs is not None:
+            st_v_arr, opp_act_arr, opp_val_arr = compute_game_st_and_opp(
+                game_states, game_players, game_root_vals, game_action_idxs, winner, horizon=8
+            )
+        else:
+            st_v_arr = np.zeros(n, dtype=np.float32)
+            opp_act_arr = np.full(n, -1, dtype=np.int16)
+            opp_val_arr = np.zeros(n, dtype=np.uint8)
 
         for i in range(n):
             p = game_players[i]
@@ -120,6 +143,12 @@ class ReplayBuffer:
                 self.hq_hp[idx, 1] = hp1_norm
             self.legal_masks[idx] = masks_arr[i]
             self.policy_mask[idx] = game_pol_mask[i]
+            self.battle_occ[idx] = occ_arr[i]
+            self.battle_surv[idx] = surv_arr[i]
+            self.battle_hq_dmg[idx] = bhq_arr[i]
+            self.short_term_v[idx] = st_v_arr[i]
+            self.opp_next_act[idx] = opp_act_arr[i]
+            self.opp_next_valid[idx] = opp_val_arr[i]
 
             self.cursor = (self.cursor + 1) % self.capacity
             if self.size < self.capacity:
@@ -135,6 +164,9 @@ class ReplayBuffer:
         hq_hp: np.ndarray,
         policy_mask: np.ndarray,
         legal_masks: np.ndarray | None = None,
+        short_term_v: np.ndarray | None = None,
+        opp_next_act: np.ndarray | None = None,
+        opp_next_valid: np.ndarray | None = None,
     ) -> int:
         """Bulk-append chronological arrays into the FIFO ring buffer."""
         n = int(len(states))
@@ -149,10 +181,22 @@ class ReplayBuffer:
             policy_mask = policy_mask[cut:]
             if legal_masks is not None:
                 legal_masks = legal_masks[cut:]
+            if short_term_v is not None:
+                short_term_v = short_term_v[cut:]
+            if opp_next_act is not None:
+                opp_next_act = opp_next_act[cut:]
+            if opp_next_valid is not None:
+                opp_next_valid = opp_next_valid[cut:]
             n = self.capacity
 
         if legal_masks is None:
             legal_masks = encode_full.legal_policy_masks_batch(states)
+        occ_arr, surv_arr, bhq_arr = compute_battle_aux_batch(states)
+        if short_term_v is None:
+            short_term_v = np.where(wdl == 0, 1.0, np.where(wdl == 2, -1.0, 0.0)).astype(np.float32)
+        if opp_next_act is None or opp_next_valid is None:
+            opp_next_act = np.full(n, -1, dtype=np.int16)
+            opp_next_valid = np.zeros(n, dtype=np.uint8)
 
         first = min(n, self.capacity - self.cursor)
         c0 = self.cursor
@@ -162,6 +206,12 @@ class ReplayBuffer:
         self.hq_hp[c0: c0 + first] = hq_hp[:first]
         self.legal_masks[c0: c0 + first] = legal_masks[:first]
         self.policy_mask[c0: c0 + first] = policy_mask[:first]
+        self.battle_occ[c0: c0 + first] = occ_arr[:first]
+        self.battle_surv[c0: c0 + first] = surv_arr[:first]
+        self.battle_hq_dmg[c0: c0 + first] = bhq_arr[:first]
+        self.short_term_v[c0: c0 + first] = short_term_v[:first]
+        self.opp_next_act[c0: c0 + first] = opp_next_act[:first]
+        self.opp_next_valid[c0: c0 + first] = opp_next_valid[:first]
 
         rem = n - first
         if rem > 0:
@@ -171,6 +221,12 @@ class ReplayBuffer:
             self.hq_hp[:rem] = hq_hp[first:]
             self.legal_masks[:rem] = legal_masks[first:]
             self.policy_mask[:rem] = policy_mask[first:]
+            self.battle_occ[:rem] = occ_arr[first:]
+            self.battle_surv[:rem] = surv_arr[first:]
+            self.battle_hq_dmg[:rem] = bhq_arr[first:]
+            self.short_term_v[:rem] = short_term_v[first:]
+            self.opp_next_act[:rem] = opp_next_act[first:]
+            self.opp_next_valid[:rem] = opp_next_valid[first:]
 
         self.cursor = (self.cursor + n) % self.capacity
         self.size = min(self.capacity, self.size + n)
@@ -186,6 +242,9 @@ class ReplayBuffer:
                 "wdl": np.empty(0, dtype=np.int8),
                 "hq_hp": np.empty((0, 2), dtype=np.float32),
                 "policy_mask": np.empty(0, dtype=np.float32),
+                "short_term_v": np.empty(0, dtype=np.float32),
+                "opp_next_act": np.empty(0, dtype=np.int16),
+                "opp_next_valid": np.empty(0, dtype=np.uint8),
             }
         start = (self.cursor - k) % self.capacity
         if start + k <= self.capacity:
@@ -196,6 +255,9 @@ class ReplayBuffer:
                 "wdl": self.wdl[sl].copy(),
                 "hq_hp": self.hq_hp[sl].copy(),
                 "policy_mask": self.policy_mask[sl].copy(),
+                "short_term_v": self.short_term_v[sl].copy(),
+                "opp_next_act": self.opp_next_act[sl].copy(),
+                "opp_next_valid": self.opp_next_valid[sl].copy(),
             }
         first = self.capacity - start
         second = k - first
@@ -205,6 +267,9 @@ class ReplayBuffer:
             "wdl": np.concatenate((self.wdl[start:], self.wdl[:second]), axis=0),
             "hq_hp": np.concatenate((self.hq_hp[start:], self.hq_hp[:second]), axis=0),
             "policy_mask": np.concatenate((self.policy_mask[start:], self.policy_mask[:second]), axis=0),
+            "short_term_v": np.concatenate((self.short_term_v[start:], self.short_term_v[:second]), axis=0),
+            "opp_next_act": np.concatenate((self.opp_next_act[start:], self.opp_next_act[:second]), axis=0),
+            "opp_next_valid": np.concatenate((self.opp_next_valid[start:], self.opp_next_valid[:second]), axis=0),
         }
 
     def sample_indices(
@@ -291,6 +356,9 @@ class ReplayBuffer:
             arrs["hq_hp"],
             arrs["policy_mask"],
             legal_masks=None,
+            short_term_v=arrs.get("short_term_v"),
+            opp_next_act=arrs.get("opp_next_act"),
+            opp_next_valid=arrs.get("opp_next_valid"),
         )
         self.total_added = int(total_added) if (total_added is not None and total_added >= self.size) else self.size
         return summary, warns
@@ -325,6 +393,8 @@ def generate_selfplay_games(
     slot_hist_p: list[list[np.ndarray]] = [[] for _ in range(n_slots)]
     slot_hist_pl: list[list[int]] = [[] for _ in range(n_slots)]
     slot_hist_pm: list[list[float]] = [[] for _ in range(n_slots)]
+    slot_hist_rv: list[list[float]] = [[] for _ in range(n_slots)]
+    slot_hist_act: list[list[int]] = [[] for _ in range(n_slots)]
 
     # Stratified schedule covering all N_ARMIES x N_ARMIES matchups (incl. mirrors) evenly
     n_pairs = defs.N_ARMIES * defs.N_ARMIES
@@ -363,31 +433,33 @@ def generate_selfplay_games(
             full_slots = active_idx
             fast_slots = []
 
-        step_results: list[tuple[int, np.ndarray, np.ndarray, float]] = []
+        step_results: list[tuple[int, np.ndarray, np.ndarray, float, float]] = []
 
         if full_slots:
-            acts_f, pi_f, _ = gumbel_search_batch(
+            acts_f, pi_f, rv_f = gumbel_search_batch(
                 slot_states[full_slots], model, device, rng, cfg=full_cfg
             )
             full_moves += len(full_slots)
             for li, slot in enumerate(full_slots):
-                step_results.append((slot, acts_f[li], pi_f[li], 1.0))
+                step_results.append((slot, acts_f[li], pi_f[li], 1.0, float(rv_f[li])))
 
         if fast_slots:
-            acts_q, pi_q, _ = gumbel_search_batch(
+            acts_q, pi_q, rv_q = gumbel_search_batch(
                 slot_states[fast_slots], model, device, rng, cfg=fast_cfg
             )
             fast_moves += len(fast_slots)
             for li, slot in enumerate(fast_slots):
-                step_results.append((slot, acts_q[li], pi_q[li], 0.0))
+                step_results.append((slot, acts_q[li], pi_q[li], 0.0, float(rv_q[li])))
 
-        for slot, act, pi, p_mask in step_results:
+        for slot, act, pi, p_mask, r_val in step_results:
             st = slot_states[slot]
             cur_player = int(st[defs.META_PLAYER])
             slot_hist_s[slot].append(st.copy())
             slot_hist_p[slot].append(pi.copy())
             slot_hist_pl[slot].append(cur_player)
             slot_hist_pm[slot].append(p_mask)
+            slot_hist_rv[slot].append(r_val)
+            slot_hist_act[slot].append(int(encode_full.action_to_policy_idx(act)))
 
             rules.step_action(st, act, alive, prebattle, dummy_log, 0)
 
@@ -404,6 +476,8 @@ def generate_selfplay_games(
                         w,
                         hp1,
                         hp2,
+                        game_root_vals=slot_hist_rv[slot],
+                        game_action_idxs=slot_hist_act[slot],
                     )
                     if w == defs.OWNER_P1:
                         p1_wins += 1
@@ -427,6 +501,8 @@ def generate_selfplay_games(
                 slot_hist_p[slot].clear()
                 slot_hist_pl[slot].clear()
                 slot_hist_pm[slot].clear()
+                slot_hist_rv[slot].clear()
+                slot_hist_act[slot].clear()
 
                 if games_started < n_games:
                     a1, a2 = matchup_sched[games_started]
@@ -474,8 +550,12 @@ def train_on_buffer(
     recency_power: float = 0.75,
     value_weight: float = 0.75,
     wdl_label_smoothing: float = 0.05,
+    battle_aux_weight: float = 0.10,
+    st_val_weight: float = 0.20,
+    opp_aux_weight: float = 0.15,
 ) -> dict[str, float]:
     model.train()
+    use_v3_aux = model.arch_version >= 3
     acc = {"loss": 0.0, "policy_loss": 0.0, "wdl_loss": 0.0, "hq_loss": 0.0}
 
     for _ in range(steps):
@@ -483,8 +563,16 @@ def train_on_buffer(
         states_b = buffer.states[idx]
         pol_b = buffer.policies[idx]
         mask_b = buffer.legal_masks[idx]
+        occ_b = buffer.battle_occ[idx]
+        surv_b = buffer.battle_surv[idx]
+        opp_b = buffer.opp_next_act[idx]
         if use_c6_aug:
-            states_b, pol_b, mask_b = encode_full.augment_batch_c6(states_b, pol_b, mask_b, rng)
+            if use_v3_aux:
+                states_b, pol_b, mask_b, occ_b, surv_b, opp_b = augment_batch_c6_with_aux(
+                    states_b, pol_b, mask_b, occ_b, surv_b, opp_b, rng
+                )
+            else:
+                states_b, pol_b, mask_b = encode_full.augment_batch_c6(states_b, pol_b, mask_b, rng)
 
         encoded = encode_full.encode_states(states_b)
         target_pol = torch.from_numpy(pol_b).to(device, non_blocking=True)
@@ -493,9 +581,16 @@ def train_on_buffer(
         legal_mask = torch.from_numpy(mask_b).to(device, non_blocking=True)
         pol_mask = torch.from_numpy(buffer.policy_mask[idx]).to(device, non_blocking=True)
 
+        t_occ = torch.from_numpy(occ_b).to(device, non_blocking=True) if use_v3_aux else None
+        t_surv = torch.from_numpy(surv_b).to(device, non_blocking=True) if use_v3_aux else None
+        t_bhq = torch.from_numpy(buffer.battle_hq_dmg[idx]).to(device, non_blocking=True) if use_v3_aux else None
+        t_stv = torch.from_numpy(buffer.short_term_v[idx]).to(device, non_blocking=True) if use_v3_aux else None
+        t_opp = torch.from_numpy(opp_b.astype(np.int64)).to(device, non_blocking=True) if use_v3_aux else None
+        t_oppv = torch.from_numpy(buffer.opp_next_valid[idx]).to(device, non_blocking=True) if use_v3_aux else None
+
         optimizer.zero_grad(set_to_none=True)
         with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-            out = model.forward_encoded(encoded, device)
+            out = model.forward_train_encoded(encoded, device) if use_v3_aux else model.forward_encoded(encoded, device)
             loss, m = compute_az_loss(
                 out,
                 target_pol,
@@ -505,6 +600,15 @@ def train_on_buffer(
                 policy_mask=pol_mask,
                 value_weight=value_weight,
                 wdl_label_smoothing=wdl_label_smoothing,
+                battle_occ=t_occ,
+                battle_surv=t_surv,
+                battle_hq_dmg=t_bhq,
+                short_term_v=t_stv,
+                opp_next_act=t_opp,
+                opp_next_valid=t_oppv,
+                battle_aux_weight=battle_aux_weight,
+                st_val_weight=st_val_weight,
+                opp_aux_weight=opp_aux_weight,
             )
 
         if scaler is not None:
@@ -714,6 +818,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--weight-decay", type=float, default=1e-4)
     p.add_argument("--value-weight", type=float, default=0.75, help="WDL value loss weight (reduces value overfit)")
     p.add_argument("--wdl-label-smoothing", type=float, default=0.05, help="WDL label smoothing (prevents overconfident |v|>0.9)")
+    p.add_argument("--battle-aux-weight", type=float, default=0.10, help="v3 E1 Battle-Outcome aux loss weight (0 to disable)")
+    p.add_argument("--st-val-weight", type=float, default=0.20, help="v3 E4 Short-Term Value (+8) aux loss weight (0 to disable)")
+    p.add_argument("--opp-aux-weight", type=float, default=0.15, help="v3 E5 Opponent Next-Cell aux loss weight (0 to disable)")
     p.add_argument("--ema-decay", type=float, default=0.70, help="Actor EMA decay per iteration (0=always latest)")
     p.add_argument("--no-c6-aug", action="store_true")
     p.add_argument("--no-cuda-graphs", action="store_true")
@@ -767,7 +874,8 @@ def main() -> None:
         if resume_ckpt is not None:
             sd_res = resume_ckpt["model_state_dict"]
             model_config = dict(resume_ckpt["model_config"])
-            model_config.setdefault("arch_version", 2 if "tile_embedding.0.weight" in sd_res else 1)
+            inferred_arch = 3 if "battle_surv_head.0.weight" in sd_res else (2 if "tile_embedding.0.weight" in sd_res else 1)
+            model_config.setdefault("arch_version", inferred_arch)
             model = HexHybridNet(**model_config).to(device)
             model.load_state_dict(sd_res, strict=True)
             log(f"[resume] Loaded compatible training state from iter {resume_ckpt['iteration']} ({args.resume})")
@@ -955,6 +1063,9 @@ def main() -> None:
                         hq_hp=w_rec["hq_hp"],
                         policy_mask=w_rec["policy_mask"],
                         extra_meta={"kind": "warmup", "games": int(w_stats["games"])},
+                        short_term_v=w_rec["short_term_v"],
+                        opp_next_act=w_rec["opp_next_act"],
+                        opp_next_valid=w_rec["opp_next_valid"],
                     )
                     w_shard_note = f" | shard={w_sp.name} ({w_sp.stat().st_size / 1e6:.2f}MB)"
                 log(
@@ -992,6 +1103,9 @@ def main() -> None:
                     hq_hp=it_rec["hq_hp"],
                     policy_mask=it_rec["policy_mask"],
                     extra_meta={"games": int(sp_stats["games"]), "draw_rate": round(sp_stats["draw_rate"], 4)},
+                    short_term_v=it_rec["short_term_v"],
+                    opp_next_act=it_rec["opp_next_act"],
+                    opp_next_valid=it_rec["opp_next_valid"],
                 )
                 shard_note = f", sh={it_sp.stat().st_size / 1e6:.1f}M"
 
@@ -1020,6 +1134,9 @@ def main() -> None:
                 recency_power=args.recency_power,
                 value_weight=args.value_weight,
                 wdl_label_smoothing=args.wdl_label_smoothing,
+                battle_aux_weight=args.battle_aux_weight,
+                st_val_weight=args.st_val_weight,
+                opp_aux_weight=args.opp_aux_weight,
             )
             scheduler.step()
             tr_sec = time.perf_counter() - t_tr

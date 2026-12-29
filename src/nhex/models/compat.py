@@ -152,7 +152,8 @@ def inspect_checkpoint(path: str | Path) -> CheckpointReport:
         warnings.append("brak engine_meta (starszy format checkpointu)")
 
     # 2. Direct tensor-shape inspection (catches legacy checkpoints even without engine_meta)
-    arch_ver = int(cfg.get("arch_version", 2 if "tile_embedding.0.weight" in sd else 1))
+    inferred_arch = 3 if "battle_surv_head.0.weight" in sd else (2 if "tile_embedding.0.weight" in sd else 1)
+    arch_ver = int(cfg.get("arch_version", inferred_arch))
     w_tile = sd.get("tile_embedding.0.weight") if arch_ver >= 2 else sd.get("tile_embedding.weight")
     if w_tile is None:
         errors.append("brak wagi 'tile_embedding'")

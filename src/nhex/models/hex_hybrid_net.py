@@ -93,9 +93,19 @@ _FULL_SEQ_REL, N_FULL_SEQ_REL = _build_full_seq_rel_matrix()
 
 
 class HexHybridOutput(NamedTuple):
-    policy_logits: torch.Tensor   # [B, 349]
+    policy_logits: torch.Tensor   # [B, 482]
     wdl_logits: torch.Tensor      # [B, 3]  -> [win, draw, loss]
     hq_hp_pred: torch.Tensor      # [B, 2]  -> [my_final_hq_hp / 20, opp_final_hq_hp / 20]
+
+
+class HexHybridTrainOutput(NamedTuple):
+    policy_logits: torch.Tensor
+    wdl_logits: torch.Tensor
+    hq_hp_pred: torch.Tensor
+    battle_surv_logits: torch.Tensor | None = None  # v3 E1: [B, 19] per-hex survival
+    battle_hq_pred: torch.Tensor | None = None      # v3 E1: [B, 2] immediate battle HQ dmg
+    st_val_pred: torch.Tensor | None = None         # v3 E4: [B] short-term value
+    opp_cell_logits: torch.Tensor | None = None     # v3 E5: [B, 20] opponent next cell/battle
 
 
 # --------------------------------------------------------------------------- #
@@ -348,7 +358,7 @@ class _CUDAGraphBucket:
 # Named architecture presets (benchmarked on RTX 3060, bf16 + CUDA Graphs)
 # --------------------------------------------------------------------------- #
 MODEL_PRESETS: dict[str, dict[str, int | float]] = {
-    # ~0.64M params | 4 layers | fast prototyping
+    # ~0.69M params | 4 layers | fast prototyping
     "compact": {
         "d_model": 96,
         "d_edge": 36,
@@ -358,9 +368,9 @@ MODEL_PRESETS: dict[str, dict[str, int | float]] = {
         "d_policy_pair": 48,
         "dropout": 0.05,
         "value_dropout": 0.25,
-        "arch_version": 2,
+        "arch_version": 3,
     },
-    # ~1.6M params | 5 layers | 1.00x baseline
+    # ~1.76M params | 5 layers | 1.00x baseline
     "medium": {
         "d_model": 144,
         "d_edge": 54,
@@ -370,9 +380,9 @@ MODEL_PRESETS: dict[str, dict[str, int | float]] = {
         "d_policy_pair": 72,
         "dropout": 0.05,
         "value_dropout": 0.25,
-        "arch_version": 2,
+        "arch_version": 3,
     },
-    # ~10.2M params | 10 layers | ~1.75x medium; all dims x32 Tensor Core aligned, 2 heads/hex dir
+    # ~10.61M params | 10 layers | ~1.75x medium; all dims x32 Tensor Core aligned, 2 heads/hex dir
     "large": {
         "d_model": 288,
         "d_edge": 96,
@@ -382,7 +392,7 @@ MODEL_PRESETS: dict[str, dict[str, int | float]] = {
         "d_policy_pair": 96,
         "dropout": 0.07,
         "value_dropout": 0.25,
-        "arch_version": 2,
+        "arch_version": 3,
     },
 }
 
@@ -413,7 +423,7 @@ class HexHybridNet(nn.Module):
         d_policy_pair: int = 48,
         dropout: float = 0.05,
         value_dropout: float = 0.25,
-        arch_version: int = 2,
+        arch_version: int = 3,
     ):
         super().__init__()
         self.d_model = d_model
@@ -422,6 +432,7 @@ class HexHybridNet(nn.Module):
         self.num_layers = num_layers
         self.arch_version = int(arch_version)
         is_v2 = self.arch_version >= 2
+        is_v3 = self.arch_version >= 3
         self._cuda_graphs: dict[int, _CUDAGraphBucket] = {}
         self._cuda_graph_buckets: tuple[int, ...] = ()
 
@@ -552,6 +563,39 @@ class HexHybridNet(nn.Module):
             self.wdl_head = nn.Linear(d_model, 3)
             self.hq_hp_head = nn.Linear(d_model, 2)
 
+        # --- v3 Training-Only Auxiliary Heads (0.0% inference / CUDA Graph cost) ---
+        if is_v3:
+            d_val_aux = min(d_model, 128)
+            # E1: Battle-Outcome Aux (per-hex immediate battle survival + battle HQ dmg)
+            self.battle_surv_head = nn.Sequential(
+                nn.Linear(d_model, d_model // 2),
+                nn.GELU(),
+                nn.Linear(d_model // 2, 1),
+            )
+            self.battle_hq_head = nn.Linear(d_val_aux, 2)
+            # E4: KataGo Short-Term Value Aux (+8 step lookahead value)
+            self.st_val_head = nn.Sequential(
+                nn.Dropout(value_dropout),
+                nn.Linear(d_val_aux, 1),
+            )
+            # E5: Opponent Next-Cell Policy Aux (0..18 hex cell, 19 battle/global)
+            self.opp_cell_head = nn.Sequential(
+                nn.Linear(d_model, d_model // 2),
+                nn.GELU(),
+                nn.Linear(d_model // 2, 1),
+            )
+            self.opp_global_head = nn.Sequential(
+                nn.Linear(d_model, d_model // 2),
+                nn.GELU(),
+                nn.Linear(d_model // 2, 1),
+            )
+        else:
+            self.battle_surv_head = None
+            self.battle_hq_head = None
+            self.st_val_head = None
+            self.opp_cell_head = None
+            self.opp_global_head = None
+
     def enable_cuda_graphs(
         self,
         buckets: tuple[int, ...] = (1, 4, 8, 16, 32, 64, 128, 256),
@@ -575,7 +619,7 @@ class HexHybridNet(nn.Module):
         self._cuda_graphs = {}
         self._cuda_graph_buckets = ()
 
-    def forward(
+    def _forward_core(
         self,
         board_feats: torch.Tensor,
         my_hand_feats: torch.Tensor,
@@ -584,7 +628,8 @@ class HexHybridNet(nn.Module):
         opp_hand_mask: torch.Tensor,
         deck_stats: torch.Tensor,
         global_feats: torch.Tensor,
-    ) -> HexHybridOutput:
+        compute_aux: bool = False,
+    ) -> HexHybridTrainOutput:
         bsz = board_feats.shape[0]
         device = board_feats.device
 
@@ -629,18 +674,16 @@ class HexHybridNet(nn.Module):
         pair = F.gelu(ph.unsqueeze(2) + pc.unsqueeze(1) + ph.unsqueeze(2) * pc.unsqueeze(1))
 
         if self.arch_version >= 2:
-            # Direction-aware placement rotation logits (pair x 6-dir neighbor edge messages)
-            pe = self.place_edge_proj(last_edge_msg)  # [B, 19, 6, d_pair]
+            pe = self.place_edge_proj(last_edge_msg)
             pdir = F.gelu(pair.unsqueeze(3) + pe.unsqueeze(1) + pair.unsqueeze(3) * pe.unsqueeze(1))
             place_logits = (self.place_rot_head(pair) + self.place_dir_head(pdir).squeeze(-1)).reshape(bsz, -1)
 
-            # Src-conditioned + direction-aware move logits (extracts h_src via TF_IS_SELECTED)
             src_mask = board_feats[:, :, encode_full.TF_IS_SELECTED].unsqueeze(-1).to(h_cells.dtype)
-            h_src = (h_cells * src_mask).sum(dim=1, keepdim=True)  # [B, 1, d_model]
-            ms = self.move_src_proj(h_src)                         # [B, 1, d_pair]
-            mc = self.move_cell_proj(h_cells)                      # [B, 19, d_pair]
-            mpair = F.gelu(ms + mc + ms * mc)                      # [B, 19, d_pair]
-            me = self.move_edge_proj(last_edge_msg)                # [B, 19, 6, d_pair]
+            h_src = (h_cells * src_mask).sum(dim=1, keepdim=True)
+            ms = self.move_src_proj(h_src)
+            mc = self.move_cell_proj(h_cells)
+            mpair = F.gelu(ms + mc + ms * mc)
+            me = self.move_edge_proj(last_edge_msg)
             mdir = F.gelu(mpair.unsqueeze(2) + me + mpair.unsqueeze(2) * me)
             move_logits = (self.move_rot_head(mpair) + self.move_dir_head(mdir).squeeze(-1)).reshape(bsz, -1)
         else:
@@ -655,7 +698,6 @@ class HexHybridNet(nn.Module):
         br = self.board_readout(h_cells)
         br_mean = br.mean(dim=1)
         if self.arch_version >= 2:
-            # Board Gated Attention Pool + masked hand pools
             b_scores = self.board_attn_scorer(br).squeeze(-1).float()
             b_weights = F.softmax(b_scores, dim=-1).to(br.dtype)
             br_attn = torch.einsum("bn,bnc->bc", b_weights, br)
@@ -676,10 +718,58 @@ class HexHybridNet(nn.Module):
         wdl_logits = self.wdl_head(v_feat)
         hq_hp_pred = self.hq_hp_head(v_feat)
 
-        return HexHybridOutput(
+        b_surv = b_hq = st_v = opp_c = None
+        if compute_aux and self.arch_version >= 3:
+            b_surv = self.battle_surv_head(h_cells).squeeze(-1)
+            b_hq = self.battle_hq_head(v_feat)
+            st_v = torch.tanh(self.st_val_head(v_feat).squeeze(-1))
+            opp_c = torch.cat(
+                (self.opp_cell_head(h_cells).squeeze(-1), self.opp_global_head(h_global)),
+                dim=-1,
+            )
+
+        return HexHybridTrainOutput(
             policy_logits=policy_logits,
             wdl_logits=wdl_logits,
             hq_hp_pred=hq_hp_pred,
+            battle_surv_logits=b_surv,
+            battle_hq_pred=b_hq,
+            st_val_pred=st_v,
+            opp_cell_logits=opp_c,
+        )
+
+    def forward(
+        self,
+        board_feats: torch.Tensor,
+        my_hand_feats: torch.Tensor,
+        my_hand_mask: torch.Tensor,
+        opp_hand_feats: torch.Tensor,
+        opp_hand_mask: torch.Tensor,
+        deck_stats: torch.Tensor,
+        global_feats: torch.Tensor,
+    ) -> HexHybridOutput:
+        # Pure inference / CUDA Graph path: skips v3 aux heads completely (0.0% overhead!)
+        out = self._forward_core(
+            board_feats, my_hand_feats, my_hand_mask,
+            opp_hand_feats, opp_hand_mask, deck_stats, global_feats,
+            compute_aux=False,
+        )
+        return HexHybridOutput(
+            policy_logits=out.policy_logits,
+            wdl_logits=out.wdl_logits,
+            hq_hp_pred=out.hq_hp_pred,
+        )
+
+    def forward_train_encoded(self, batch: encode_full.EncodedBatch, device: torch.device) -> HexHybridTrainOutput:
+        return self._forward_core(
+            board_feats=torch.from_numpy(batch.board_feats).to(device, non_blocking=True),
+            my_hand_feats=torch.from_numpy(batch.my_hand_feats).to(device, non_blocking=True),
+            my_hand_mask=torch.from_numpy(batch.my_hand_mask).to(device, non_blocking=True),
+            opp_hand_feats=torch.from_numpy(batch.opp_hand_feats).to(device, non_blocking=True),
+            opp_hand_mask=torch.from_numpy(batch.opp_hand_mask).to(device, non_blocking=True),
+            deck_stats=torch.from_numpy(batch.deck_stats).to(device, non_blocking=True),
+            global_feats=torch.from_numpy(batch.global_feats).to(device, non_blocking=True),
+            compute_aux=(self.arch_version >= 3),
         )
 
     def forward_encoded(self, batch: encode_full.EncodedBatch, device: torch.device) -> HexHybridOutput:
@@ -789,15 +879,25 @@ class HexHybridNet(nn.Module):
 # Multi-task Gumbel AlphaZero / KataGo loss (supports Playout Cap Randomization)
 # --------------------------------------------------------------------------- #
 def compute_az_loss(
-    output: HexHybridOutput,
-    target_policy: torch.Tensor,                # float32[B, 349]
+    output: HexHybridOutput | HexHybridTrainOutput,
+    target_policy: torch.Tensor,                # float32[B, 482]
     target_wdl: torch.Tensor,                   # int64[B] or float32[B, 3]
     target_hq_hp: torch.Tensor,                 # float32[B, 2]
-    legal_mask: torch.Tensor | None = None,     # bool[B, 349]
+    legal_mask: torch.Tensor | None = None,     # bool[B, 482]
     policy_mask: torch.Tensor | None = None,    # float32[B] (1.0=train policy, 0.0=value-only fast cap)
     value_weight: float = 1.0,
     hq_weight: float = 0.5,
     wdl_label_smoothing: float = 0.0,
+    # Optional v3 training-only auxiliary targets & weights
+    battle_occ: torch.Tensor | None = None,     # float32[B, 19]
+    battle_surv: torch.Tensor | None = None,    # float32[B, 19]
+    battle_hq_dmg: torch.Tensor | None = None,  # float32[B, 2]
+    short_term_v: torch.Tensor | None = None,   # float32[B]
+    opp_next_act: torch.Tensor | None = None,   # int64[B] (0..19, -1 invalid)
+    opp_next_valid: torch.Tensor | None = None, # float32[B]
+    battle_aux_weight: float = 0.10,
+    st_val_weight: float = 0.20,
+    opp_aux_weight: float = 0.15,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     logits = output.policy_logits.float()
     if legal_mask is not None:
@@ -823,12 +923,60 @@ def compute_az_loss(
         wdl_loss = -(target_wdl.float() * wdl_log_p).sum(dim=-1).mean()
 
     hq_loss = F.smooth_l1_loss(output.hq_hp_pred.float(), target_hq_hp.float(), beta=0.1)
-
     total = policy_loss + value_weight * wdl_loss + hq_weight * hq_loss
+
+    aux_b_val = 0.0
+    aux_st_val = 0.0
+    aux_opp_val = 0.0
+    if isinstance(output, HexHybridTrainOutput):
+        if (
+            battle_aux_weight > 0.0
+            and output.battle_surv_logits is not None
+            and battle_occ is not None
+            and battle_surv is not None
+        ):
+            bce_per = F.binary_cross_entropy_with_logits(
+                output.battle_surv_logits.float(), battle_surv.float(), reduction="none"
+            )
+            occ_f = battle_occ.float()
+            loss_surv = (bce_per * occ_f).sum() / occ_f.sum().clamp(min=1.0)
+            loss_b = loss_surv
+            if output.battle_hq_pred is not None and battle_hq_dmg is not None:
+                loss_b = loss_b + F.smooth_l1_loss(output.battle_hq_pred.float(), battle_hq_dmg.float(), beta=0.1)
+            total = total + battle_aux_weight * loss_b
+            aux_b_val = float(loss_b.detach().item())
+
+        if (
+            st_val_weight > 0.0
+            and output.st_val_pred is not None
+            and short_term_v is not None
+        ):
+            loss_st = F.smooth_l1_loss(output.st_val_pred.float(), short_term_v.float(), beta=0.2)
+            total = total + st_val_weight * loss_st
+            aux_st_val = float(loss_st.detach().item())
+
+        if (
+            opp_aux_weight > 0.0
+            and output.opp_cell_logits is not None
+            and opp_next_act is not None
+            and opp_next_valid is not None
+        ):
+            ov = opp_next_valid.float()
+            if float(ov.sum().item()) > 0.0:
+                ce_opp = F.cross_entropy(
+                    output.opp_cell_logits.float(), opp_next_act.long().clamp(min=0), reduction="none"
+                )
+                loss_opp = (ce_opp * ov).sum() / ov.sum().clamp(min=1.0)
+                total = total + opp_aux_weight * loss_opp
+                aux_opp_val = float(loss_opp.detach().item())
+
     metrics = {
         "loss": float(total.detach().item()),
         "policy_loss": float(policy_loss.detach().item()),
         "wdl_loss": float(wdl_loss.detach().item()),
         "hq_loss": float(hq_loss.detach().item()),
+        "aux_battle_loss": aux_b_val,
+        "aux_st_loss": aux_st_val,
+        "aux_opp_loss": aux_opp_val,
     }
     return total, metrics

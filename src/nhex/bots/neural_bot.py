@@ -36,7 +36,8 @@ def load_hex_hybrid_checkpoint(
     ckpt = torch.load(path, map_location=dev, weights_only=False)
     cfg = ckpt.get("model_config", {})
     sd = ckpt["model_state_dict"]
-    arch_ver = int(cfg.get("arch_version", 2 if "tile_embedding.0.weight" in sd else 1))
+    inferred_arch = 3 if "battle_surv_head.0.weight" in sd else (2 if "tile_embedding.0.weight" in sd else 1)
+    arch_ver = int(cfg.get("arch_version", inferred_arch))
     model = HexHybridNet(
         d_model=cfg.get("d_model", 96),
         d_edge=cfg.get("d_edge", 36),

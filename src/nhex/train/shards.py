@@ -99,8 +99,11 @@ def save_shard(
     hq_hp: np.ndarray,
     policy_mask: np.ndarray,
     extra_meta: dict[str, Any] | None = None,
+    short_term_v: np.ndarray | None = None,
+    opp_next_act: np.ndarray | None = None,
+    opp_next_valid: np.ndarray | None = None,
 ) -> Path:
-    """Atomically write one compressed self-play iteration shard."""
+    """Atomically write one compressed self-play iteration shard (v1 + optional v3 aux)."""
     root = Path(shards_dir)
     root.mkdir(parents=True, exist_ok=True)
     out_path = shard_path_for_iter(root, iteration)
@@ -115,21 +118,29 @@ def save_shard(
         "iteration": int(iteration),
         "n_samples": int(len(states)),
         "n_policy_samples": int(len(pol_indices)),
+        "has_aux_targets": bool(short_term_v is not None and opp_next_act is not None),
         "engine_meta": engine_metadata(),
     }
     if extra_meta:
         meta["extra"] = extra_meta
 
-    np.savez_compressed(
-        tmp_path,
-        states=np.asarray(states, dtype=np.int8),
-        wdl=np.asarray(wdl, dtype=np.int8),
-        hq_hp=np.asarray(hq_hp, dtype=np.float16),
-        policy_mask=pm_bool.astype(np.uint8),
-        pol_indices=pol_indices,
-        pol_values=pol_values,
-        meta_json=np.array(json.dumps(meta), dtype=object),
-    )
+    payload: dict[str, Any] = {
+        "states": np.asarray(states, dtype=np.int8),
+        "wdl": np.asarray(wdl, dtype=np.int8),
+        "hq_hp": np.asarray(hq_hp, dtype=np.float16),
+        "policy_mask": pm_bool.astype(np.uint8),
+        "pol_indices": pol_indices,
+        "pol_values": pol_values,
+        "meta_json": np.array(json.dumps(meta), dtype=object),
+    }
+    if short_term_v is not None:
+        payload["short_term_v"] = np.asarray(short_term_v, dtype=np.float16)
+    if opp_next_act is not None:
+        payload["opp_next_act"] = np.asarray(opp_next_act, dtype=np.int16)
+    if opp_next_valid is not None:
+        payload["opp_next_valid"] = np.asarray(opp_next_valid, dtype=np.uint8)
+
+    np.savez_compressed(tmp_path, **payload)
     tmp_path.replace(out_path)
     return out_path
 
@@ -178,6 +189,10 @@ def load_shard(
         policy_mask = np.asarray(data["policy_mask"], dtype=np.float32)
         pol_indices = np.asarray(data["pol_indices"], dtype=np.int64)
         pol_values = np.asarray(data["pol_values"], dtype=np.float32)
+        has_st = "short_term_v" in data.files
+        short_term_v = np.asarray(data["short_term_v"], dtype=np.float32) if has_st else None
+        opp_next_act = np.asarray(data["opp_next_act"], dtype=np.int16) if "opp_next_act" in data.files else None
+        opp_next_valid = np.asarray(data["opp_next_valid"], dtype=np.uint8) if "opp_next_valid" in data.files else None
 
     n = len(states)
     policies = np.zeros((n, encode_full.POLICY_SIZE), dtype=np.float32)
@@ -189,12 +204,22 @@ def load_shard(
         vals[good] /= row_sum[good]
         policies[pol_indices] = vals
 
+    if short_term_v is None:
+        # Backward-compat fallback for v1 shards: terminal z in [-1, 1]
+        short_term_v = np.where(wdl == 0, 1.0, np.where(wdl == 2, -1.0, 0.0)).astype(np.float32)
+    if opp_next_act is None or opp_next_valid is None:
+        opp_next_act = np.full(n, -1, dtype=np.int16)
+        opp_next_valid = np.zeros(n, dtype=np.uint8)
+
     arrays = {
         "states": states,
         "policies": policies,
         "wdl": wdl,
         "hq_hp": hq_hp,
         "policy_mask": policy_mask,
+        "short_term_v": short_term_v,
+        "opp_next_act": opp_next_act,
+        "opp_next_valid": opp_next_valid,
     }
     return arrays, meta, warnings
 
@@ -245,7 +270,7 @@ def load_shards_concat(
 
     out = {
         k: np.concatenate([c[k] for c in chosen_chunks], axis=0)
-        for k in ("states", "policies", "wdl", "hq_hp", "policy_mask")
+        for k in ("states", "policies", "wdl", "hq_hp", "policy_mask", "short_term_v", "opp_next_act", "opp_next_valid")
     }
     if max_samples_tail is not None and len(out["states"]) > max_samples_tail:
         cut = len(out["states"]) - max_samples_tail

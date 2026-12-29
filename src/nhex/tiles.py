@@ -52,9 +52,10 @@ _Z = (0, 0, 0, 0, 0, 0)
 _ALL6 = (1, 1, 1, 1, 1, 1)
 _F1 = (1, 0, 0, 0, 0, 0)          # d0
 _F2 = (1, 1, 0, 0, 0, 0)          # d0, d1
-_F3 = (1, 1, 0, 0, 0, 1)          # d5, d0, d1
+_F3 = (1, 1, 0, 0, 0, 1)          # d5, d0, d1 (3 adjacent sides)
+_STAR3 = (1, 0, 1, 0, 1, 0)       # d0, d2, d4 (3 alternating star sides)
 _SIDE2 = (0, 1, 0, 0, 0, 1)       # d1, d5 (flanking front)
-_X4 = (1, 1, 0, 1, 1, 0)          # d0, d1, d3, d4 (4-sided Hunter-Killer)
+_HK4 = (1, 1, 0, 1, 0, 1)         # d5, d0, d1 (3 adjacent) + d3 (1 opposite)
 
 
 @dataclass(frozen=True)
@@ -133,8 +134,8 @@ TILE_SPECS: list[TileSpec] = [
     TileSpec("mol_blocker", CAT_UNIT, hp=3, inits=(), shield=_F1),
     TileSpec("mol_hybrid", CAT_UNIT, hp=1, inits=(3,), ranged=_F1),
     TileSpec("mol_gauss_cannon", CAT_UNIT, hp=2, inits=(1,), piercing=_F1),
-    TileSpec("mol_juggernaut", CAT_UNIT, hp=2, inits=(1,), melee=(2, 0, 0, 0, 0, 0), ranged=(0, 1, 0, 0, 0, 0), shield=_F3),
-    TileSpec("mol_hunter_killer", CAT_UNIT, hp=1, inits=(3,), melee=_X4),
+    TileSpec("mol_juggernaut", CAT_UNIT, hp=2, inits=(1,), melee=(2, 0, 0, 0, 0, 0), ranged=(0, 1, 0, 0, 0, 0), shield=_STAR3),
+    TileSpec("mol_hunter_killer", CAT_UNIT, hp=1, inits=(3,), melee=_HK4),
     TileSpec("mol_clown", CAT_UNIT, hp=2, inits=(2,), melee=_F2, clown=True),
     TileSpec("mol_armored_hunter", CAT_UNIT, hp=1, inits=(2,), melee=_ALL6, shield=_F2),
     TileSpec("mol_armored_guard", CAT_UNIT, hp=1, inits=(2,), ranged=_SIDE2, shield=_F1),
@@ -144,10 +145,10 @@ TILE_SPECS: list[TileSpec] = [
     TileSpec("mol_net_fighter", CAT_UNIT, hp=1, inits=(), net=_F2),
     TileSpec("mol_stormtrooper", CAT_UNIT, hp=2, inits=(2, 1), ranged=_F1),
     TileSpec("mol_mother", CAT_MODULE, hp=1, mod_extra_act=_F1),
-    TileSpec("mol_medic", CAT_MODULE, hp=1, mod_medic=_F3),
-    TileSpec("mol_brain", CAT_MODULE, hp=1, mod_melee=_F3, mod_ranged=_F3),
-    TileSpec("mol_officer", CAT_MODULE, hp=1, mod_ranged=_F3),
-    TileSpec("mol_scout", CAT_MODULE, hp=1, mod_init=_F3),
+    TileSpec("mol_medic", CAT_MODULE, hp=1, mod_medic=_STAR3),
+    TileSpec("mol_brain", CAT_MODULE, hp=1, mod_melee=_STAR3, mod_ranged=_STAR3),
+    TileSpec("mol_officer", CAT_MODULE, hp=1, mod_ranged=_STAR3),
+    TileSpec("mol_scout", CAT_MODULE, hp=1, mod_init=_STAR3),
 
     # 52..64: OUTPOST / POSTERUNEK (1 HQ + 6 warriors + 6 modules; NH 3.0 PDF p. 15)
     TileSpec("out_hq", CAT_HQ, hp=20, inits=(0,), melee=_ALL6, mod_extra_act=_ALL6),
@@ -155,14 +156,14 @@ TILE_SPECS: list[TileSpec] = [
     TileSpec("out_hmg", CAT_UNIT, hp=1, inits=(2, 1), ranged=_F1),
     TileSpec("out_commando", CAT_UNIT, hp=1, inits=(3,), ranged=_F1),
     TileSpec("out_annihilator", CAT_UNIT, hp=1, inits=(2,), ranged=(2, 0, 0, 0, 0, 0)),
-    TileSpec("out_mobile_armor", CAT_UNIT, hp=1, inits=(3, 2), melee=(2, 0, 0, 0, 0, 0), ranged=(0, 1, 0, 0, 0, 0), mobility=True),
+    TileSpec("out_mobile_armor", CAT_UNIT, hp=1, inits=(3, 2), melee=(2, 0, 0, 0, 0, 0), ranged=(0, 0, 0, 0, 0, 1), mobility=True),
     TileSpec("out_brawler", CAT_UNIT, hp=1, inits=(3,), melee=(2, 0, 0, 0, 0, 0)),
     TileSpec("out_saboteur", CAT_MODULE, hp=1, mod_enemy_init=_ALL6),
     TileSpec("out_recon_center", CAT_MODULE, hp=1, recon_center=True),
     TileSpec("out_medic", CAT_MODULE, hp=1, mod_medic=_F3),
     TileSpec("out_officer", CAT_MODULE, hp=1, mod_ranged=_ALL6),
     TileSpec("out_scoper", CAT_MODULE, hp=1, mod_scoper=_ALL6),
-    TileSpec("out_scout", CAT_MODULE, hp=1, mod_init=_F3),
+    TileSpec("out_scout", CAT_MODULE, hp=1, mod_init=_STAR3),
 ]
 
 N_TYPES = len(TILE_SPECS)

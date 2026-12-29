@@ -89,7 +89,15 @@ def test_1_armies_and_decks():
     assert ROT_PERIOD[TILE_ID["out_hq"]] == 1
     assert ROT_PERIOD[TILE_ID["heg_transport"]] == 1
     assert ROT_PERIOD[TILE_ID["heg_officer_1"]] == 6
-    assert ROT_PERIOD[TILE_ID["mol_hunter_killer"]] == 3
+    assert ROT_PERIOD[TILE_ID["mol_hunter_killer"]] == 6
+    assert ROT_PERIOD[TILE_ID["mol_juggernaut"]] == 6
+    assert ROT_PERIOD[TILE_ID["mol_medic"]] == 2
+    assert ROT_PERIOD[TILE_ID["mol_brain"]] == 2
+    assert ROT_PERIOD[TILE_ID["mol_officer"]] == 2
+    assert ROT_PERIOD[TILE_ID["mol_scout"]] == 2
+    assert ROT_PERIOD[TILE_ID["out_scout"]] == 2
+    assert ROT_PERIOD[TILE_ID["out_medic"]] == 6
+    assert ROT_PERIOD[TILE_ID["out_mobile_armor"]] == 6
     assert ROT_PERIOD[TILE_ID["out_saboteur"]] == 1
     assert ROT_PERIOD[TILE_ID["out_recon_center"]] == 1
     assert ROT_PERIOD[TILE_ID["out_officer"]] == 1

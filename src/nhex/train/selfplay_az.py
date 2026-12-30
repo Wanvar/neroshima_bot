@@ -107,6 +107,7 @@ class ReplayBuffer:
         hp2_norm: float,
         game_root_vals: list[float] | None = None,
         game_action_idxs: list[int] | None = None,
+        zero_opp_next: bool = False,
     ) -> int:
         n = len(game_states)
         if n == 0:
@@ -119,6 +120,8 @@ class ReplayBuffer:
             st_v_arr, opp_act_arr, opp_val_arr = compute_game_st_and_opp(
                 game_states, game_players, game_root_vals, game_action_idxs, winner, horizon=8
             )
+            if zero_opp_next:
+                opp_val_arr[:] = 0
         else:
             st_v_arr = np.zeros(n, dtype=np.float32)
             opp_act_arr = np.full(n, -1, dtype=np.int16)
@@ -376,14 +379,23 @@ def generate_selfplay_games(
     fast_cfg: GumbelConfig | None = None,
     full_search_prob: float = 0.25,
     seed: int = 42,
+    hist_model: HexHybridNet | None = None,
+    hist_prob: float = 0.0,
+    hist_cfg: GumbelConfig | None = None,
 ) -> dict[str, float]:
     """
-    Run `n_games` parallel GPU-batched Gumbel AlphaZero self-play games with
-    optional KataGo Playout Cap Randomization (`fast_cfg` + `full_search_prob`).
+    Run `n_games` parallel GPU-batched Gumbel AlphaZero self-play games with:
+      * optional KataGo Playout Cap Randomization (`fast_cfg` + `full_search_prob`),
+      * optional Historical / Anchor opponent games (`hist_model` + `hist_prob`):
+        for the historical opponent's moves, `policy_mask` is STRICTLY 0.0 (and
+        `opp_next_valid` is masked to 0 for those games) so Policy & E5 only learn
+        from the current `model`, while Value (WDL/HQ) and E1/E4 gain diverse coverage.
     """
     rng = np.random.default_rng(seed)
     n_slots = min(n_games, parallel_games)
     use_cap_rand = fast_cfg is not None and 0.0 < full_search_prob < 1.0
+    use_hist = hist_model is not None and hist_prob > 0.0
+    eff_hist_cfg = hist_cfg or fast_cfg or full_cfg
 
     alive = np.empty(defs.N_CELLS, dtype=np.int8)
     prebattle = np.empty((defs.N_CELLS, defs.CELL_BYTES), dtype=np.int8)
@@ -391,6 +403,7 @@ def generate_selfplay_games(
 
     slot_states = np.zeros((n_slots, defs.STATE_LEN), dtype=np.int8)
     slot_active = [True] * n_slots
+    slot_hist_owner = [0] * n_slots  # 0 = pure self-play, OWNER_P1 or OWNER_P2 = hist_model seat
     slot_hist_s: list[list[np.ndarray]] = [[] for _ in range(n_slots)]
     slot_hist_p: list[list[np.ndarray]] = [[] for _ in range(n_slots)]
     slot_hist_pl: list[list[int]] = [[] for _ in range(n_slots)]
@@ -406,9 +419,21 @@ def generate_selfplay_games(
         for p in perm:
             matchup_sched.append((int(p) // defs.N_ARMIES, int(p) % defs.N_ARMIES))
 
+    # Balanced historical-opponent seat schedule (equal P1/P2 seats, randomly distributed)
+    hist_owner_sched = np.zeros(n_games, dtype=np.int8)
+    if use_hist:
+        n_hist = int(round(n_games * min(1.0, max(0.0, hist_prob))))
+        n_hist = min(n_games, max(0, (n_hist // 2) * 2))
+        if n_hist > 0:
+            chosen_idx = rng.choice(n_games, size=n_hist, replace=False)
+            half = n_hist // 2
+            hist_owner_sched[chosen_idx[:half]] = defs.OWNER_P1
+            hist_owner_sched[chosen_idx[half:]] = defs.OWNER_P2
+
     games_started = 0
     for s in range(n_slots):
         a1, a2 = matchup_sched[games_started]
+        slot_hist_owner[s] = int(hist_owner_sched[games_started])
         est.new_game_armies(slot_states[s], int(rng.integers(1, 2**31 - 1)), a1, a2)
         games_started += 1
 
@@ -416,6 +441,9 @@ def generate_selfplay_games(
     samples_added = 0
     full_moves = 0
     fast_moves = 0
+    hist_moves = 0
+    hist_games = 0
+    hist_actor_score = 0.0
     p1_wins = p2_wins = draws = 0
     heg_vs_bor_games = 0
     heg_vs_bor_wins = 0.0
@@ -427,12 +455,29 @@ def generate_selfplay_games(
         if not active_idx:
             break
 
-        if use_cap_rand:
-            is_full = rng.random(len(active_idx)) < full_search_prob
-            full_slots = [slot for slot, flag in zip(active_idx, is_full) if flag]
-            fast_slots = [slot for slot, flag in zip(active_idx, is_full) if not flag]
+        if use_hist:
+            hist_slots = [
+                slot
+                for slot in active_idx
+                if slot_hist_owner[slot] != 0
+                and int(slot_states[slot][defs.META_PLAYER]) == slot_hist_owner[slot]
+            ]
+            actor_slots = [
+                slot
+                for slot in active_idx
+                if slot_hist_owner[slot] == 0
+                or int(slot_states[slot][defs.META_PLAYER]) != slot_hist_owner[slot]
+            ]
         else:
-            full_slots = active_idx
+            hist_slots = []
+            actor_slots = active_idx
+
+        if use_cap_rand and actor_slots:
+            is_full = rng.random(len(actor_slots)) < full_search_prob
+            full_slots = [slot for slot, flag in zip(actor_slots, is_full) if flag]
+            fast_slots = [slot for slot, flag in zip(actor_slots, is_full) if not flag]
+        else:
+            full_slots = actor_slots
             fast_slots = []
 
         step_results: list[tuple[int, np.ndarray, np.ndarray, float, float]] = []
@@ -453,6 +498,16 @@ def generate_selfplay_games(
             for li, slot in enumerate(fast_slots):
                 step_results.append((slot, acts_q[li], pi_q[li], 0.0, float(rv_q[li])))
 
+        if hist_slots:
+            assert hist_model is not None
+            acts_h, pi_h, rv_h = gumbel_search_batch(
+                slot_states[hist_slots], hist_model, device, rng, cfg=eff_hist_cfg
+            )
+            hist_moves += len(hist_slots)
+            for li, slot in enumerate(hist_slots):
+                # STRICT policy_mask = 0.0 on historical opponent's moves!
+                step_results.append((slot, acts_h[li], pi_h[li], 0.0, float(rv_h[li])))
+
         for slot, act, pi, p_mask, r_val in step_results:
             st = slot_states[slot]
             cur_player = int(st[defs.META_PLAYER])
@@ -470,6 +525,7 @@ def generate_selfplay_games(
                     w = int(st[defs.META_WINNER])
                     hp1 = float(rules.hq_hp(st, defs.OWNER_P1)) / 20.0
                     hp2 = float(rules.hq_hp(st, defs.OWNER_P2)) / 20.0
+                    is_hist_game = slot_hist_owner[slot] != 0
                     samples_added += buffer.add_game(
                         slot_hist_s[slot],
                         slot_hist_p[slot],
@@ -480,7 +536,15 @@ def generate_selfplay_games(
                         hp2,
                         game_root_vals=slot_hist_rv[slot],
                         game_action_idxs=slot_hist_act[slot],
+                        zero_opp_next=is_hist_game,
                     )
+                    if is_hist_game:
+                        hist_games += 1
+                        actor_seat = defs.OWNER_P2 if slot_hist_owner[slot] == defs.OWNER_P1 else defs.OWNER_P1
+                        if w == actor_seat:
+                            hist_actor_score += 1.0
+                        elif w == defs.WINNER_DRAW:
+                            hist_actor_score += 0.5
                     if w == defs.OWNER_P1:
                         p1_wins += 1
                     elif w == defs.OWNER_P2:
@@ -508,6 +572,7 @@ def generate_selfplay_games(
 
                 if games_started < n_games:
                     a1, a2 = matchup_sched[games_started]
+                    slot_hist_owner[slot] = int(hist_owner_sched[games_started])
                     est.new_game_armies(slot_states[slot], int(rng.integers(1, 2**31 - 1)), a1, a2)
                     games_started += 1
                 else:
@@ -519,6 +584,9 @@ def generate_selfplay_games(
         "samples": float(samples_added),
         "full_moves": float(full_moves),
         "fast_moves": float(fast_moves),
+        "hist_moves": float(hist_moves),
+        "hist_games": float(hist_games),
+        "hist_actor_wr": hist_actor_score / max(1, hist_games) if hist_games > 0 else float("nan"),
         "sec": dt,
         "games_per_min": games_done / max(dt / 60.0, 1e-6),
         "avg_turns": total_turns / max(1, games_done),
@@ -820,12 +888,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--gumbel-scale", type=float, default=0.65, help="Opening Gumbel noise scale (full search)")
     p.add_argument("--gumbel-late-scale", type=float, default=0.20, help="Late-game Gumbel scale (turn >= 12)")
     p.add_argument("--gumbel-final-scale", type=float, default=0.05, help="Final/overtime/battle-choice Gumbel scale")
-    p.add_argument("--recency-power", type=float, default=0.75, help="Recency sampling bias (<1 favors fresher data)")
+    p.add_argument("--recency-power", type=float, default=0.80, help="Recency sampling bias (<1 favors fresher data)")
     p.add_argument("--replay-ratio", type=float, default=2.0, help="Target gradient samples per new self-play sample")
     p.add_argument("--train-steps", type=int, default=0, help="If >0 overrides dynamic replay-ratio step count")
     p.add_argument("--batch-size", type=int, default=256)
-    p.add_argument("--lr", type=float, default=3e-4)
-    p.add_argument("--min-lr", type=float, default=8e-5)
+    p.add_argument("--lr", type=float, default=2.5e-4)
+    p.add_argument("--min-lr", type=float, default=6e-5)
     p.add_argument("--weight-decay", type=float, default=1e-4)
     p.add_argument("--value-weight", type=float, default=0.75, help="WDL value loss weight (reduces value overfit)")
     p.add_argument("--wdl-label-smoothing", type=float, default=0.05, help="WDL label smoothing (prevents overconfident |v|>0.9)")
@@ -833,13 +901,17 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--st-val-weight", type=float, default=0.20, help="v3 E4 Short-Term Value (+8) aux loss weight (0 to disable)")
     p.add_argument("--opp-aux-weight", type=float, default=0.15, help="v3 E5 Opponent Next-Cell aux loss weight (0 to disable)")
     p.add_argument("--ema-decay", type=float, default=0.70, help="Actor EMA decay per iteration (0=always latest)")
+    p.add_argument("--hist-prob", type=float, default=0.15, help="Fraction of self-play games vs historical/anchor opponent (0 to disable)")
+    p.add_argument("--hist-pool-size", type=int, default=12, help="Max rolling historical snapshots kept in hist_pool/")
+    p.add_argument("--hist-snapshot-every", type=int, default=5, help="Add actor snapshot to hist_pool/ every N iters")
+    p.add_argument("--hist-sims", type=int, default=16, help="MCTS simulations for historical opponent moves (policy_mask=0)")
     p.add_argument("--no-c6-aug", action="store_true")
     p.add_argument("--no-cuda-graphs", action="store_true")
 
-    p.add_argument("--eval-every", type=int, default=5)
-    p.add_argument("--eval-games", type=int, default=32)
+    p.add_argument("--eval-every", type=int, default=10)
+    p.add_argument("--eval-games", type=int, default=64)
     p.add_argument("--eval-sims", type=int, default=24)
-    p.add_argument("--promote-threshold", type=float, default=0.51)
+    p.add_argument("--promote-threshold", type=float, default=0.54)
     p.add_argument(
         "--anchor-checkpoint",
         type=str,
@@ -851,8 +923,18 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Run candidate evaluation in a persistent GIL-free child process with bounded LIFO queue",
     )
-    p.add_argument("--eval-threads", type=int, default=2, help="CPU/Numba thread cap for async evaluator")
+    p.add_argument("--eval-threads", type=int, default=4, help="CPU/Numba thread cap for async evaluator")
     p.add_argument("--eval-queue-size", type=int, default=4, help="Bounded LIFO queue capacity (3..5)")
+    p.add_argument(
+        "--eval-low-priority",
+        action="store_true",
+        help="Run async evaluator worker at BELOW_NORMAL priority on Windows (may starve under heavy self-play)",
+    )
+    p.add_argument(
+        "--eval-drain-all",
+        action="store_true",
+        help="On training exit, wait for ALL queued async evals instead of evaluating only the newest",
+    )
     return p.parse_args()
 
 
@@ -938,12 +1020,32 @@ def main() -> None:
             anchor_model_sync, _ = load_hex_hybrid_checkpoint(args.anchor_checkpoint, device=device, verify=True)
             anchor_model_sync.eval()
 
+        # Lightweight GPU slot(s) for Historical / Anchor Self-Play (policy_mask=0 on opponent moves)
+        hist_dir = run_dir / "hist_pool"
+        hist_model_slot: HexHybridNet | None = None
+        hist_anchor_model: HexHybridNet | None = None
+        if args.hist_prob > 0.0:
+            hist_dir.mkdir(parents=True, exist_ok=True)
+            hist_model_slot = HexHybridNet(**model_config).to(device)
+            hist_model_slot.load_state_dict(actor_model.state_dict())
+            hist_model_slot.eval()
+            if args.anchor_checkpoint:
+                if anchor_model_sync is not None:
+                    hist_anchor_model = anchor_model_sync
+                else:
+                    hist_anchor_model, _ = load_hex_hybrid_checkpoint(args.anchor_checkpoint, device=device, verify=True)
+                    hist_anchor_model.eval()
+
         if not args.no_cuda_graphs and device.type == "cuda":
             actor_model.enable_cuda_graphs()
             if best_model is not None:
                 best_model.enable_cuda_graphs(buckets=(1, 4, 8, 16, 32, 64))
             if anchor_model_sync is not None:
                 anchor_model_sync.enable_cuda_graphs(buckets=(1, 4, 8, 16, 32, 64))
+            if hist_model_slot is not None:
+                hist_model_slot.enable_cuda_graphs(buckets=(1, 4, 8, 16, 32))
+            if hist_anchor_model is not None and hist_anchor_model is not anchor_model_sync:
+                hist_anchor_model.enable_cuda_graphs(buckets=(1, 4, 8, 16, 32))
 
         optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
         lr_horizon = args.lr_schedule_iters if args.lr_schedule_iters > 0 else args.iterations
@@ -1018,6 +1120,22 @@ def main() -> None:
             else None
         )
 
+        hist_cfg = (
+            GumbelConfig(
+                num_simulations=max(4, int(args.hist_sims)),
+                max_considered_actions=min(12, args.max_considered),
+                add_gumbel_noise=True,
+                gumbel_scale=min(args.gumbel_scale, 0.35),
+                gumbel_late_scale=min(args.gumbel_late_scale, 0.12),
+                gumbel_final_scale=args.gumbel_final_scale,
+                gumbel_late_turn=12,
+                randomize_undrawn=True,
+                target_eval_batch=32,
+            )
+            if args.hist_prob > 0.0
+            else None
+        )
+
         best_ckpt_path = run_dir / "best.pt"
         metrics_path = run_dir / "metrics.csv"
 
@@ -1063,6 +1181,7 @@ def main() -> None:
                 anchor_checkpoint=args.anchor_checkpoint,
                 eval_threads=args.eval_threads,
                 queue_size=args.eval_queue_size,
+                low_priority=args.eval_low_priority,
                 use_cuda_graphs=not args.no_cuda_graphs,
                 initial_best_s3=initial_best_s3,
                 initial_best_overall=initial_best_overall,
@@ -1080,13 +1199,15 @@ def main() -> None:
         log(
             f"SelfPlay: iters={start_iter}..{args.iterations}, warmup={args.warmup_games}g, games/iter={args.games_per_iter}, "
             f"parallel={args.parallel_games}, full={args.num_simulations}s ({args.full_search_prob*100:.0f}%), "
-            f"fast={args.fast_simulations}s, window={args.min_window:,}->{args.buffer_capacity:,} (a={args.window_alpha}), "
+            f"fast={args.fast_simulations}s, hist={args.hist_prob*100:.0f}%@{args.hist_sims}s (pool={args.hist_pool_size}), "
+            f"window={args.min_window:,}->{args.buffer_capacity:,} (a={args.window_alpha}), "
             f"gumbel={args.gumbel_scale}/{args.gumbel_late_scale}/{args.gumbel_final_scale}, shards={use_shards}"
         )
         mid_label = "Anchor" if args.anchor_checkpoint else "S2"
         log(
             f"Eval: every={args.eval_every}it, games={args.eval_games}g@{args.eval_sims}s, "
-            f"async={args.async_eval} (thr={args.eval_threads}, lifo={args.eval_queue_size}), "
+            f"promote>={args.promote_threshold*100:.0f}%, async={args.async_eval} "
+            f"(thr={args.eval_threads}, lifo={args.eval_queue_size}, low_prio={args.eval_low_priority}), "
             f"mid={mid_label}" + (f" ({args.anchor_checkpoint})" if args.anchor_checkpoint else "")
         )
         log("=" * 84)
@@ -1147,6 +1268,15 @@ def main() -> None:
                     run_dir / "champion_overall.pt",
                 )
 
+            # Save initial snapshot (iter 0) into hist_pool for historical self-play
+            if args.hist_prob > 0.0 and hist_model_slot is not None:
+                h0 = hist_dir / "hist_it0000.pt"
+                if not h0.exists():
+                    torch.save(
+                        {"model_state_dict": {k: v.detach().cpu() for k, v in actor_model.state_dict().items()}},
+                        h0,
+                    )
+
             # Pre-populate ReplayBuffer with pure on-policy self-play games before Iter 1
             if args.warmup_games > 0:
                 w_stats = generate_selfplay_games(
@@ -1187,6 +1317,27 @@ def main() -> None:
             best_overall_score = initial_best_overall
 
         for it in range(start_iter, args.iterations + 1):
+            # Pick a historical / anchor opponent for `args.hist_prob` fraction of games
+            chosen_hist_model: HexHybridNet | None = None
+            hist_tag_opp = ""
+            if args.hist_prob > 0.0 and hist_model_slot is not None:
+                pool_files = sorted(hist_dir.glob("hist_it*.pt"))
+                use_anchor_now = (
+                    hist_anchor_model is not None
+                    and (not pool_files or float(train_rng.random()) < 0.25)
+                )
+                if use_anchor_now:
+                    chosen_hist_model = hist_anchor_model
+                    hist_tag_opp = "Anc"
+                elif pool_files:
+                    pick_p = pool_files[int(train_rng.integers(0, len(pool_files)))]
+                    h_ckpt = torch.load(pick_p, map_location="cpu", weights_only=False)
+                    # In-place load preserves CUDA Graph tensor addresses!
+                    hist_model_slot.load_state_dict(h_ckpt["model_state_dict"], strict=True)
+                    hist_model_slot.eval()
+                    chosen_hist_model = hist_model_slot
+                    hist_tag_opp = pick_p.stem.replace("hist_", "")
+
             sp_stats = generate_selfplay_games(
                 model=actor_model,
                 device=device,
@@ -1197,6 +1348,9 @@ def main() -> None:
                 fast_cfg=fast_cfg,
                 full_search_prob=args.full_search_prob,
                 seed=args.seed + it * 10_000,
+                hist_model=chosen_hist_model,
+                hist_prob=args.hist_prob if chosen_hist_model is not None else 0.0,
+                hist_cfg=hist_cfg,
             )
 
             shard_note = ""
@@ -1252,6 +1406,27 @@ def main() -> None:
             # Continuous EMA update into CUDA-Graph-backed actor_model (zero stall!)
             _update_ema_inplace(actor_model, model, decay=args.ema_decay)
             actor_model.eval()
+
+            # Periodically snapshot EMA actor weights into rolling hist_pool/
+            if (
+                args.hist_prob > 0.0
+                and args.hist_snapshot_every > 0
+                and it % args.hist_snapshot_every == 0
+            ):
+                snap_p = hist_dir / f"hist_it{it:04d}.pt"
+                tmp_hp = hist_dir / f".hist_it{it:04d}.tmp.pt"
+                torch.save(
+                    {"model_state_dict": {k: v.detach().cpu() for k, v in actor_model.state_dict().items()}},
+                    tmp_hp,
+                )
+                tmp_hp.replace(snap_p)
+                all_snaps = sorted(hist_dir.glob("hist_it*.pt"))
+                while len(all_snaps) > max(1, int(args.hist_pool_size)):
+                    oldest = all_snaps.pop(0)
+                    try:
+                        oldest.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
             torch.save(
                 {
@@ -1383,11 +1558,14 @@ def main() -> None:
                 if not np.isnan(vs_s2)
                 else eval_queued_tag
             )
+            hist_log = ""
+            if int(sp_stats.get("hist_games", 0)) > 0:
+                hist_log = f", h={int(sp_stats['hist_games'])}g/{hist_tag_opp}({sp_stats['hist_actor_wr']*100:.0f}%)"
             log(
                 f"[Iter {it:02d}/{args.iterations:02d}] "
                 f"sp={int(sp_stats['games'])}g/{sp_stats['sec']:.1f}s ({sp_stats['games_per_min']:.0f} g/min, "
                 f"win={buffer.active_window_size():,}/{buffer.total_added:,}{shard_note}, "
-                f"dr={sp_stats['draw_rate']*100:.1f}%, H/B={sp_stats['heg_vs_bor_rate']*100:.0f}%) | "
+                f"dr={sp_stats['draw_rate']*100:.1f}%, H/B={sp_stats['heg_vs_bor_rate']*100:.0f}%{hist_log}) | "
                 f"tr={eff_steps}st/{tr_sec:.1f}s lr={cur_lr:.1e} loss={tr_stats['loss']:.4f} "
                 f"(pol={tr_stats['policy_loss']:.4f}, wdl={tr_stats['wdl_loss']:.4f}, hq={tr_stats['hq_loss']:.4f})"
                 f"{eval_str}"
@@ -1444,7 +1622,7 @@ def main() -> None:
     finally:
         if async_eval is not None:
             log("[AsyncEval] Waiting for remaining evaluation(s) to finish cleanly...")
-            async_eval.flush_and_close()
+            async_eval.flush_and_close(drain_all=bool(args.eval_drain_all))
             log("[AsyncEval] Worker shut down cleanly.")
         log_f.close()
 

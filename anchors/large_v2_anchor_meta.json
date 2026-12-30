@@ -1,0 +1,77 @@
+{
+  "selected_candidate": "best(it60)",
+  "winner": {
+    "name": "best(it60)",
+    "aliases": [
+      "best",
+      "latest_it60"
+    ],
+    "path": "C:\\Users\\adiii\\PycharmProjects\\neroshima_bot\\runs\\az_v5_large_v2_60it\\best.pt",
+    "iteration": 60,
+    "fp": "136420c1235e",
+    "vs_s3": 57.03,
+    "vs_s3_wdl": "73/0/55",
+    "vs_old_anchor": 49.22,
+    "vs_old_anchor_wdl": "62/2/64",
+    "h2h_avg": 53.12,
+    "h2h_wdl": "66/4/58",
+    "composite": 53.12,
+    "vs_s3_128s_64g": 67.19,
+    "vs_s3_128s_wdl": "42/2/20"
+  },
+  "all_candidates": [
+    {
+      "name": "best(it60)",
+      "aliases": [
+        "best",
+        "latest_it60"
+      ],
+      "path": "C:\\Users\\adiii\\PycharmProjects\\neroshima_bot\\runs\\az_v5_large_v2_60it\\best.pt",
+      "iteration": 60,
+      "fp": "136420c1235e",
+      "vs_s3": 57.03,
+      "vs_s3_wdl": "73/0/55",
+      "vs_old_anchor": 49.22,
+      "vs_old_anchor_wdl": "62/2/64",
+      "h2h_avg": 53.12,
+      "h2h_wdl": "66/4/58",
+      "composite": 53.12,
+      "vs_s3_128s_64g": 67.19,
+      "vs_s3_128s_wdl": "42/2/20"
+    },
+    {
+      "name": "champ_overall(it50)",
+      "aliases": [
+        "champ_overall",
+        "best_vs_s3"
+      ],
+      "path": "C:\\Users\\adiii\\PycharmProjects\\neroshima_bot\\runs\\az_v5_large_v2_60it\\champion_overall.pt",
+      "iteration": 50,
+      "fp": "8336860bfd9e",
+      "vs_s3": 57.03,
+      "vs_s3_wdl": "71/4/53",
+      "vs_old_anchor": 53.91,
+      "vs_old_anchor_wdl": "68/2/58",
+      "h2h_avg": 46.88,
+      "h2h_wdl": "58/4/66",
+      "composite": 52.61
+    }
+  ],
+  "engine_meta": {
+    "schema_version": 1,
+    "layout_version": 5,
+    "state_len": 206,
+    "tile_feat_dim": 82,
+    "global_feat_dim": 47,
+    "policy_size": 482,
+    "n_deck_types": 60,
+    "n_armies": 4,
+    "armies": [
+      "Hegemony",
+      "Borgo",
+      "Moloch",
+      "Outpost"
+    ],
+    "tiles_sha256": "466c4ac1c03b6239"
+  }
+}

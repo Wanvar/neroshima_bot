@@ -30,6 +30,7 @@ from ..encode import full as encode_full
 from ..engine import rng as erng, rules, state as est
 from ..models.compat import engine_metadata
 from ..models.hex_hybrid_net import HexHybridNet, MODEL_PRESETS, compute_az_loss, get_model_preset
+from .aux_targets import augment_batch_c6_with_aux, compute_battle_aux_batch
 from .shards import load_shards_concat
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -262,6 +263,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--dropout", type=float, default=None)
     p.add_argument("--value-dropout", type=float, default=None)
     p.add_argument("--wdl-weight", type=float, default=0.70)
+    p.add_argument("--battle-aux-weight", type=float, default=0.10, help="v3 E1 battle aux loss weight (shards mode)")
+    p.add_argument("--st-val-weight", type=float, default=0.20, help="v3 E4 short-term value aux weight (shards mode)")
+    p.add_argument("--opp-aux-weight", type=float, default=0.15, help="v3 E5 opp next-cell aux weight (shards mode)")
 
     p.add_argument("--arena-games", type=int, default=20)
     p.add_argument("--skip-arena", action="store_true")
@@ -313,6 +317,9 @@ def main() -> None:
             wdl_np = sh_arrs["wdl"]
             hq_np = sh_arrs["hq_hp"]
             pol_mask_np = sh_arrs["policy_mask"]
+            st_v_np = sh_arrs.get("short_term_v")
+            opp_act_np = sh_arrs.get("opp_next_act")
+            opp_val_np = sh_arrs.get("opp_next_valid")
             actions_np = None
             log(
                 f"[shards] Loaded {data_meta['n_shards']} shards (iter {data_meta['iter_min']}..{data_meta['iter_max']}) -> "
@@ -324,6 +331,7 @@ def main() -> None:
             )
             policies_np = None
             pol_mask_np = None
+            st_v_np = opp_act_np = opp_val_np = None
 
         n_total = len(states_np)
         split_idx = int((1.0 - args.val_ratio) * n_total)
@@ -335,10 +343,15 @@ def main() -> None:
             tr_policies = policies_np[:split_idx]
             tr_pol_mask = pol_mask_np[:split_idx]
             tr_legal_masks = encode_full.legal_policy_masks_batch(tr_states)
+            tr_occ, tr_surv, tr_bhq = compute_battle_aux_batch(tr_states)
+            tr_st_v = st_v_np[:split_idx] if st_v_np is not None else np.zeros(split_idx, dtype=np.float32)
+            tr_opp_act = opp_act_np[:split_idx] if opp_act_np is not None else np.full(split_idx, -1, dtype=np.int16)
+            tr_opp_val = opp_val_np[:split_idx] if opp_val_np is not None else np.zeros(split_idx, dtype=np.uint8)
             tr_actions = None
         else:
             tr_actions = actions_np[:split_idx]
             tr_policies = tr_pol_mask = tr_legal_masks = None
+            tr_occ = tr_surv = tr_bhq = tr_st_v = tr_opp_act = tr_opp_val = None
 
         # Pre-encode validation set once onto GPU
         va_encoded = encode_full.encode_states(states_np[split_idx:])
@@ -422,20 +435,37 @@ def main() -> None:
             n_batches = (split_idx + args.batch_size - 1) // args.batch_size
             tr_loss_t = torch.zeros((), device=device, dtype=torch.float32)
 
+            use_v3_aux = use_shards_mode and model.arch_version >= 3
             for start in range(0, split_idx, args.batch_size):
                 idx = perm[start: start + args.batch_size]
+                t_occ = t_surv = t_bhq = t_stv = t_opp = t_oppv = None
                 if use_shards_mode:
                     st_b = tr_states[idx]
                     pol_b = tr_policies[idx]
                     lm_b = tr_legal_masks[idx]
+                    occ_b = tr_occ[idx]
+                    surv_b = tr_surv[idx]
+                    opp_b = tr_opp_act[idx]
                     if not args.no_c6_aug:
-                        st_b, pol_b, lm_b = encode_full.augment_batch_c6(st_b, pol_b, lm_b, rng)
+                        if use_v3_aux:
+                            st_b, pol_b, lm_b, occ_b, surv_b, opp_b = augment_batch_c6_with_aux(
+                                st_b, pol_b, lm_b, occ_b, surv_b, opp_b, rng
+                            )
+                        else:
+                            st_b, pol_b, lm_b = encode_full.augment_batch_c6(st_b, pol_b, lm_b, rng)
                     enc_b = encode_full.encode_states(st_b)
                     target_pol = torch.from_numpy(pol_b).to(device, non_blocking=True)
                     lm = torch.from_numpy(lm_b).to(device, non_blocking=True)
                     pm_t = torch.from_numpy(tr_pol_mask[idx]).to(device, non_blocking=True)
                     wdl_t = torch.from_numpy(tr_wdl[idx].astype(np.int64)).to(device, non_blocking=True)
                     hq_t = torch.from_numpy(tr_hq[idx]).to(device, non_blocking=True)
+                    if use_v3_aux:
+                        t_occ = torch.from_numpy(occ_b).to(device, non_blocking=True)
+                        t_surv = torch.from_numpy(surv_b).to(device, non_blocking=True)
+                        t_bhq = torch.from_numpy(tr_bhq[idx]).to(device, non_blocking=True)
+                        t_stv = torch.from_numpy(tr_st_v[idx]).to(device, non_blocking=True)
+                        t_opp = torch.from_numpy(opp_b.astype(np.int64)).to(device, non_blocking=True)
+                        t_oppv = torch.from_numpy(tr_opp_val[idx]).to(device, non_blocking=True)
                 else:
                     bf = torch.from_numpy(tr_enc.board_feats[idx]).to(device, non_blocking=True)
                     mhf = torch.from_numpy(tr_enc.my_hand_feats[idx]).to(device, non_blocking=True)
@@ -454,11 +484,26 @@ def main() -> None:
                 optimizer.zero_grad(set_to_none=True)
                 with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                     if use_shards_mode:
-                        out = model.forward_encoded(enc_b, device)
+                        out = model.forward_train_encoded(enc_b, device) if use_v3_aux else model.forward_encoded(enc_b, device)
                     else:
                         out = model(bf, mhf, mhm, ohf, ohm, ds, gf)
                     loss, _ = compute_az_loss(
-                        out, target_pol, wdl_t, hq_t, legal_mask=lm, policy_mask=pm_t, value_weight=args.wdl_weight
+                        out,
+                        target_pol,
+                        wdl_t,
+                        hq_t,
+                        legal_mask=lm,
+                        policy_mask=pm_t,
+                        value_weight=args.wdl_weight,
+                        battle_occ=t_occ,
+                        battle_surv=t_surv,
+                        battle_hq_dmg=t_bhq,
+                        short_term_v=t_stv,
+                        opp_next_act=t_opp,
+                        opp_next_valid=t_oppv,
+                        battle_aux_weight=args.battle_aux_weight,
+                        st_val_weight=args.st_val_weight,
+                        opp_aux_weight=args.opp_aux_weight,
                     )
 
                 if scaler is not None:

@@ -9,6 +9,7 @@ venv/
 __pycache__/
 *.pyc
 
-# Generated datasets and training runs
+# Generated datasets, training runs, and frozen anchor weights
 data/
 runs/
+anchors/*.pt

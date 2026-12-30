@@ -93,6 +93,15 @@ class BoundedLIFOQueue:
             while self._buf or self._in_flight:
                 self._cv.wait()
 
+    def drop_all_except_newest(self) -> list[EvalJob]:
+        """Keep only the single newest queued job (top of LIFO) and return all older jobs."""
+        dropped: list[EvalJob] = []
+        with self._cv:
+            while len(self._buf) > 1:
+                dropped.append(self._buf.popleft())
+            self._cv.notify_all()
+        return dropped
+
     def close(self) -> None:
         with self._cv:
             self._closed = True
@@ -116,10 +125,11 @@ class AsyncEvaluatorClient:
         eval_games: int = 64,
         eval_sims: int = 24,
         max_considered: int = 12,
-        promote_threshold: float = 0.51,
+        promote_threshold: float = 0.54,
         anchor_checkpoint: str = "",
-        eval_threads: int = 2,
+        eval_threads: int = 4,
         queue_size: int = 4,
+        low_priority: bool = False,
         use_cuda_graphs: bool = True,
         initial_best_s3: float = 0.0,
         initial_best_overall: float = 0.0,
@@ -170,7 +180,7 @@ class AsyncEvaluatorClient:
             cmd.append("--no-cuda-graphs")
 
         creationflags = 0
-        if os.name == "nt":
+        if os.name == "nt" and low_priority:
             creationflags = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)
 
         self._proc = subprocess.Popen(
@@ -336,7 +346,18 @@ class AsyncEvaluatorClient:
                 ]
             )
 
-    def flush_and_close(self, timeout: float = 600.0) -> None:
+    def flush_and_close(self, timeout: float = 600.0, drain_all: bool = False) -> None:
+        if not drain_all:
+            dropped = self.queue.drop_all_except_newest()
+            for job in dropped:
+                if job.delete_after:
+                    self._safe_unlink(job.cand_path)
+            if dropped:
+                its = ", ".join(str(j.iteration) for j in dropped)
+                self.log_fn(
+                    f"  [AsyncEval] Shutdown fast-flush: dropped stale queued candidate(s) it=[{its}], "
+                    f"finishing only in-flight + newest."
+                )
         self.queue.wait_until_idle()
         self.queue.close()
         self._coord_thread.join(timeout=timeout)

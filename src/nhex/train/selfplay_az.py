@@ -709,6 +709,7 @@ def _save_training_checkpoint(
     train_rng: np.random.Generator,
     model_config: dict,
     best_s3_score: float,
+    best_overall_score: float = 0.0,
     keep_snapshot: bool = False,
     use_shards: bool = True,
     best_ckpt_path: Path | None = None,
@@ -734,6 +735,7 @@ def _save_training_checkpoint(
         "model_config": model_config,
         "engine_meta": meta,
         "best_s3_score": float(best_s3_score),
+        "best_overall_score": float(best_overall_score),
         "total_samples_seen": int(buffer.total_added),
     }
 
@@ -1049,6 +1051,7 @@ def main() -> None:
             )
 
         initial_best_s3 = float(resume_ckpt.get("best_s3_score", 0.0)) if resume_ckpt is not None else 0.0
+        initial_best_overall = float(resume_ckpt.get("best_overall_score", 0.0)) if resume_ckpt is not None else 0.0
         if args.async_eval:
             async_eval = AsyncEvaluatorClient(
                 run_dir=run_dir,
@@ -1062,6 +1065,7 @@ def main() -> None:
                 queue_size=args.eval_queue_size,
                 use_cuda_graphs=not args.no_cuda_graphs,
                 initial_best_s3=initial_best_s3,
+                initial_best_overall=initial_best_overall,
                 log_fn=log,
             )
 
@@ -1092,6 +1096,7 @@ def main() -> None:
                 # Run Iter 0 baseline asynchronously in parallel with the warmup games!
                 async_eval.submit(0, best_ckpt_path, is_baseline=True, delete_after=False)
                 best_s3_score = 0.0
+                best_overall_score = 0.0
             else:
                 # Iter 0 baseline Arena measurement on fixed seeds (sync mode)
                 assert best_model is not None
@@ -1119,14 +1124,28 @@ def main() -> None:
                     if anchor_model_sync is not None
                     else SearchBot(depth=2, beam_width=10)
                 )
-                b_h = play_match_batched(base_bot, HeuristicBot(), n_games=args.eval_games, seed=9000)
                 b_mid = play_match_batched(base_bot, mid_opp, n_games=args.eval_games, seed=9500)
                 b_s3 = play_match_batched(base_bot, SearchBot(depth=3, beam_width=8), n_games=args.eval_games, seed=9700)
+                b_ov = 0.5 * (b_mid.score_a + b_s3.score_a)
                 log(
                     f"[Iter 00/{args.iterations:02d}] Baseline Arena ({args.eval_games}g) -> "
-                    f"vsH={b_h.score_a*100:5.1f}% | vs{mid_label}={b_mid.score_a*100:5.1f}% | vsS3={b_s3.score_a*100:5.1f}%"
+                    f"vs{mid_label}={b_mid.score_a*100:5.1f}% | vsS3={b_s3.score_a*100:5.1f}% | overall={b_ov*100:5.1f}%"
                 )
                 best_s3_score = b_s3.score_a
+                best_overall_score = b_ov
+                torch.save(
+                    {
+                        "model_state_dict": best_model.state_dict(),
+                        "model_config": model_config,
+                        "engine_meta": engine_metadata(),
+                        "iteration": 0,
+                        "vs_mid": b_mid.score_a * 100.0,
+                        "mid_label": mid_label,
+                        "vs_s3": b_s3.score_a * 100.0,
+                        "overall": b_ov * 100.0,
+                    },
+                    run_dir / "champion_overall.pt",
+                )
 
             # Pre-populate ReplayBuffer with pure on-policy self-play games before Iter 1
             if args.warmup_games > 0:
@@ -1165,6 +1184,7 @@ def main() -> None:
                 )
         else:
             best_s3_score = initial_best_s3
+            best_overall_score = initial_best_overall
 
         for it in range(start_iter, args.iterations + 1):
             sp_stats = generate_selfplay_games(
@@ -1246,6 +1266,7 @@ def main() -> None:
 
             vs_heur = vs_s2 = vs_s3 = vs_best = float("nan")
             promoted = False
+            champion = False
             eval_queued_tag = ""
             if it % args.eval_every == 0 or it == args.iterations:
                 if async_eval is not None:
@@ -1299,11 +1320,11 @@ def main() -> None:
                         if anchor_model_sync is not None
                         else SearchBot(depth=2, beam_width=10)
                     )
-                    r_h = play_match_batched(cand_bot, HeuristicBot(), n_games=args.eval_games, seed=9000)
                     r_s2 = play_match_batched(cand_bot, mid_opp, n_games=args.eval_games, seed=9500)
                     r_s3 = play_match_batched(cand_bot, SearchBot(depth=3, beam_width=8), n_games=args.eval_games, seed=9700)
                     r_b = play_match_batched(cand_bot, best_bot, n_games=args.eval_games, seed=9900 + it * 31)
-                    vs_heur = r_h.score_a * 100.0
+                    ov_score = 0.5 * (r_s2.score_a + r_s3.score_a)
+                    vs_heur = ov_score * 100.0  # stored in overall slot for sync CSV compatibility
                     vs_s2 = r_s2.score_a * 100.0
                     vs_s3 = r_s3.score_a * 100.0
                     vs_best = r_b.score_a * 100.0
@@ -1321,6 +1342,23 @@ def main() -> None:
                             run_dir / "best_vs_s3.pt",
                         )
 
+                    if ov_score > best_overall_score:
+                        best_overall_score = ov_score
+                        torch.save(
+                            {
+                                "model_state_dict": actor_model.state_dict(),
+                                "model_config": model_config,
+                                "engine_meta": engine_metadata(),
+                                "iteration": it,
+                                "vs_mid": vs_s2,
+                                "mid_label": mid_label,
+                                "vs_s3": vs_s3,
+                                "overall": vs_heur,
+                            },
+                            run_dir / "champion_overall.pt",
+                        )
+                        champion = True
+
                     if r_b.score_a >= args.promote_threshold:
                         best_model.load_state_dict(actor_model.state_dict())
                         best_model.eval()
@@ -1330,18 +1368,19 @@ def main() -> None:
                                 "model_config": model_config,
                                 "engine_meta": engine_metadata(),
                                 "iteration": it,
-                                "vs_h": vs_heur,
-                                "vs_s2": vs_s2,
+                                "vs_mid": vs_s2,
+                                "mid_label": mid_label,
                                 "vs_s3": vs_s3,
+                                "overall": vs_heur,
                             },
                             best_ckpt_path,
                         )
                         promoted = True
 
-            promo_tag = " *PROMOTED*" if promoted else ""
+            promo_tag = (" *PROMOTED*" if promoted else "") + (" *CHAMP*" if champion else "")
             eval_str = (
-                f" | vsH={vs_heur:4.1f}% vs{mid_label}={vs_s2:4.1f}% vsS3={vs_s3:4.1f}% vsBest={vs_best:4.1f}%{promo_tag}"
-                if not np.isnan(vs_heur)
+                f" | vs{mid_label}={vs_s2:4.1f}% vsS3={vs_s3:4.1f}% overall={vs_heur:4.1f}% vsBest={vs_best:4.1f}%{promo_tag}"
+                if not np.isnan(vs_s2)
                 else eval_queued_tag
             )
             log(
@@ -1378,6 +1417,7 @@ def main() -> None:
 
             if (args.save_state_every > 0 and it % args.save_state_every == 0) or it == args.iterations:
                 cur_best_s3 = async_eval.get_best_s3_score() if async_eval is not None else best_s3_score
+                cur_best_ov = async_eval.get_best_overall_score() if async_eval is not None else best_overall_score
                 manifest_p = _save_training_checkpoint(
                     run_dir=run_dir,
                     iteration=it,
@@ -1392,6 +1432,7 @@ def main() -> None:
                     train_rng=train_rng,
                     model_config=model_config,
                     best_s3_score=cur_best_s3,
+                    best_overall_score=cur_best_ov,
                     keep_snapshot=(it % max(10, args.save_state_every * 2) == 0 or it == args.iterations),
                     use_shards=use_shards,
                     best_ckpt_path=best_ckpt_path,

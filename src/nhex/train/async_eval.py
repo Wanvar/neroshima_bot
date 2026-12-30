@@ -122,6 +122,7 @@ class AsyncEvaluatorClient:
         queue_size: int = 4,
         use_cuda_graphs: bool = True,
         initial_best_s3: float = 0.0,
+        initial_best_overall: float = 0.0,
         log_fn: Callable[[str], None] | None = None,
     ):
         self.run_dir = Path(run_dir)
@@ -131,12 +132,13 @@ class AsyncEvaluatorClient:
         self.queue = BoundedLIFOQueue(maxlen=queue_size)
         self._state_lock = threading.Lock()
         self.best_s3_score = float(initial_best_s3)
+        self.best_overall_score = float(initial_best_overall)
         self.anchor_label = Path(anchor_checkpoint).parent.name if anchor_checkpoint else "S2"
 
         if not self.eval_csv_path.exists():
             with self.eval_csv_path.open("w", newline="", encoding="utf-8") as f:
                 csv.writer(f).writerow(
-                    ["iter", "eval_games", "eval_sec", "vs_heur", "vs_anchor_or_s2", "vs_search3", "vs_best", "promoted", "anchor_label"]
+                    ["iter", "eval_games", "eval_sec", "vs_anchor_or_s2", "vs_search3", "overall", "vs_best", "promoted", "champion", "anchor_label"]
                 )
 
         # Spawn persistent worker with capped Numba/OMP threads & BELOW_NORMAL priority
@@ -160,6 +162,7 @@ class AsyncEvaluatorClient:
             "--max-considered", str(max_considered),
             "--promote-threshold", str(promote_threshold),
             "--initial-best-s3", str(initial_best_s3),
+            "--initial-best-overall", str(initial_best_overall),
         ]
         if anchor_checkpoint:
             cmd.extend(["--anchor-checkpoint", str(anchor_checkpoint)])
@@ -242,6 +245,10 @@ class AsyncEvaluatorClient:
         with self._state_lock:
             return self.best_s3_score
 
+    def get_best_overall_score(self) -> float:
+        with self._state_lock:
+            return self.best_overall_score
+
     def _coordinator_loop(self) -> None:
         assert self._proc.stdin is not None
         assert self._proc.stdout is not None
@@ -280,30 +287,37 @@ class AsyncEvaluatorClient:
 
     def _handle_result(self, res: dict[str, Any]) -> None:
         it = int(res["iteration"])
-        vs_h = float(res["vs_h"])
         vs_mid = float(res["vs_mid"])
         mid_lbl = str(res["mid_label"])
         vs_s3 = float(res["vs_s3"])
+        overall = float(res["overall"])
         vs_b = res.get("vs_best")
         promoted = bool(res.get("promoted", False))
+        champion = bool(res.get("champion", False))
         sec = float(res.get("sec", 0.0))
         n_g = int(res.get("eval_games", 0))
         best_s3 = float(res.get("best_s3_score", self.best_s3_score))
+        best_ov = float(res.get("best_overall_score", self.best_overall_score))
 
         with self._state_lock:
             self.best_s3_score = max(self.best_s3_score, best_s3)
+            self.best_overall_score = max(self.best_overall_score, best_ov)
 
         if res.get("is_baseline"):
             self.log_fn(
                 f"  [AsyncEval it=00 BASELINE ({n_g}g, {sec:.1f}s)] "
-                f"vsH={vs_h:5.1f}% | vs{mid_lbl}={vs_mid:5.1f}% | vsS3={vs_s3:5.1f}%"
+                f"vs{mid_lbl}={vs_mid:5.1f}% | vsS3={vs_s3:5.1f}% | overall={overall:5.1f}%"
             )
         else:
-            promo_tag = " *PROMOTED*" if promoted else ""
+            tags = ""
+            if promoted:
+                tags += " *PROMOTED*"
+            if champion:
+                tags += " *CHAMP*"
             vs_b_str = f" vsBest={float(vs_b):5.1f}%" if vs_b is not None else ""
             self.log_fn(
                 f"  [AsyncEval it={it:02d} ({n_g}g, {sec:.1f}s, q={self.queue.qsize()})] "
-                f"vsH={vs_h:5.1f}% | vs{mid_lbl}={vs_mid:5.1f}% | vsS3={vs_s3:5.1f}% |{vs_b_str}{promo_tag}"
+                f"vs{mid_lbl}={vs_mid:5.1f}% | vsS3={vs_s3:5.1f}% | overall={overall:5.1f}% |{vs_b_str}{tags}"
             )
 
         with self.eval_csv_path.open("a", newline="", encoding="utf-8") as f:
@@ -312,11 +326,12 @@ class AsyncEvaluatorClient:
                     it,
                     n_g,
                     f"{sec:.1f}",
-                    f"{vs_h:.2f}",
                     f"{vs_mid:.2f}",
                     f"{vs_s3:.2f}",
+                    f"{overall:.2f}",
                     "" if vs_b is None else f"{float(vs_b):.2f}",
                     int(promoted),
+                    int(champion),
                     mid_lbl,
                 ]
             )
@@ -360,12 +375,13 @@ def _worker_main() -> None:
     p.add_argument("--max-considered", type=int, default=12)
     p.add_argument("--promote-threshold", type=float, default=0.51)
     p.add_argument("--initial-best-s3", type=float, default=0.0)
+    p.add_argument("--initial-best-overall", type=float, default=0.0)
     p.add_argument("--no-cuda-graphs", action="store_true")
     args = p.parse_args()
 
     import torch
     from ..bots.arena import play_match_batched
-    from ..bots.heuristic_bot import HeuristicBot, SearchBot
+    from ..bots.heuristic_bot import SearchBot
     from ..bots.neural_bot import EndgameSolverWrapper, GumbelMCTSBot, load_hex_hybrid_checkpoint
     from ..models.compat import engine_metadata
     from ..models.hex_hybrid_net import HexHybridNet
@@ -425,7 +441,7 @@ def _worker_main() -> None:
                 anchor_model_separate.enable_cuda_graphs(buckets=eval_buckets)
 
     best_s3_score = float(args.initial_best_s3)
-    heur_bot = HeuristicBot()
+    best_overall_score = float(args.initial_best_overall)
     s2_bot = SearchBot(depth=2, beam_width=10)
     s3_bot = SearchBot(depth=3, beam_width=8)
 
@@ -469,10 +485,7 @@ def _worker_main() -> None:
             name=f"AZ-it{it}+S",
         )
 
-        # 1. vs HeuristicBot
-        r_h = play_match_batched(cand_bot, heur_bot, n_games=args.eval_games, seed=9000)
-
-        # 2. vs Anchor checkpoint (if configured) OR SearchBot(d=2)
+        # 1. vs Anchor checkpoint (if configured) OR SearchBot(d=2)
         if anchor_sd_cpu is not None:
             opp_model.load_state_dict(anchor_sd_cpu, strict=True)
             opp_model.eval()
@@ -490,14 +503,32 @@ def _worker_main() -> None:
         else:
             r_mid = play_match_batched(cand_bot, s2_bot, n_games=args.eval_games, seed=9500)
 
-        # 3. vs SearchBot(d=3)
+        # 2. vs SearchBot(d=3)
         r_s3 = play_match_batched(cand_bot, s3_bot, n_games=args.eval_games, seed=9700)
 
-        # 4. vs Best (skipped for baseline iter 0)
+        overall_score = 0.5 * (r_mid.score_a + r_s3.score_a)
+
+        # 3. vs Best (skipped for baseline iter 0)
         vs_best_pct: float | None = None
         promoted = False
+        champion = False
         if is_baseline:
             best_s3_score = max(best_s3_score, r_s3.score_a)
+            if overall_score > best_overall_score:
+                best_overall_score = overall_score
+                _atomic_torch_save(
+                    {
+                        "model_state_dict": cand_sd_cpu,
+                        "model_config": model_config,
+                        "engine_meta": engine_metadata(),
+                        "iteration": it,
+                        "vs_mid": r_mid.score_a * 100.0,
+                        "mid_label": anchor_label,
+                        "vs_s3": r_s3.score_a * 100.0,
+                        "overall": overall_score * 100.0,
+                    },
+                    run_dir / "champion_overall.pt",
+                )
         else:
             opp_model.load_state_dict(best_sd_cpu, strict=True)
             opp_model.eval()
@@ -521,6 +552,23 @@ def _worker_main() -> None:
                     run_dir / "best_vs_s3.pt",
                 )
 
+            if overall_score > best_overall_score:
+                best_overall_score = overall_score
+                _atomic_torch_save(
+                    {
+                        "model_state_dict": cand_sd_cpu,
+                        "model_config": model_config,
+                        "engine_meta": engine_metadata(),
+                        "iteration": it,
+                        "vs_mid": r_mid.score_a * 100.0,
+                        "mid_label": anchor_label,
+                        "vs_s3": r_s3.score_a * 100.0,
+                        "overall": overall_score * 100.0,
+                    },
+                    run_dir / "champion_overall.pt",
+                )
+                champion = True
+
             if r_b.score_a >= args.promote_threshold:
                 best_sd_cpu = {k: v.detach().cpu().clone() for k, v in cand_sd_cpu.items()}
                 _atomic_torch_save(
@@ -529,10 +577,10 @@ def _worker_main() -> None:
                         "model_config": model_config,
                         "engine_meta": engine_metadata(),
                         "iteration": it,
-                        "vs_h": r_h.score_a * 100.0,
                         "vs_mid": r_mid.score_a * 100.0,
                         "mid_label": anchor_label,
                         "vs_s3": r_s3.score_a * 100.0,
+                        "overall": overall_score * 100.0,
                     },
                     best_ckpt_path,
                 )
@@ -549,13 +597,15 @@ def _worker_main() -> None:
             "is_baseline": is_baseline,
             "eval_games": args.eval_games,
             "sec": round(time.perf_counter() - t0, 1),
-            "vs_h": round(r_h.score_a * 100.0, 2),
             "vs_mid": round(r_mid.score_a * 100.0, 2),
             "mid_label": anchor_label,
             "vs_s3": round(r_s3.score_a * 100.0, 2),
+            "overall": round(overall_score * 100.0, 2),
             "vs_best": None if vs_best_pct is None else round(vs_best_pct, 2),
             "promoted": promoted,
+            "champion": champion,
             "best_s3_score": float(best_s3_score),
+            "best_overall_score": float(best_overall_score),
         }
         print(RESULT_PREFIX + json.dumps(out), flush=True)
 

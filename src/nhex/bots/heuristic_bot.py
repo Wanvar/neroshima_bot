@@ -82,9 +82,9 @@ def _build_tile_static_value() -> np.ndarray:
             elif t == T_SNIPER:
                 vals[t] = 2.6
             elif t == T_MOVE:
-                vals[t] = 2.2
+                vals[t] = 2.3
             elif t == T_PUSH_BACK:
-                vals[t] = 2.0
+                vals[t] = 2.4
             else:
                 vals[t] = 2.0
             continue
@@ -104,8 +104,8 @@ def _build_tile_static_value() -> np.ndarray:
                 1.4 * float(HAS_MOD_MELEE[t])
                 + 1.4 * float(HAS_MOD_RANGED[t])
                 + 1.6 * float(HAS_MOD_INIT[t])
-                + 2.0 * float(HAS_TRANSPORT[t])
-                + 2.2 * float(HAS_MEDIC[t])
+                + 2.3 * float(HAS_TRANSPORT[t])
+                + 2.5 * float(HAS_MEDIC[t])
                 + 1.2 * float(HAS_QM[t])
                 + 2.2 * float(HAS_EXTRA_ACT[t])
                 + 1.8 * float(HAS_ENEMY_INIT[t])
@@ -255,10 +255,13 @@ def eval_state(state, root_player: int) -> float:
                 sim_hp_opp = rem
         else:
             rem = float(int(HP[t]) - int(sim_cells[c, defs.COL_DMG]))
+            if rem < 0.0:
+                rem = 0.0
+            u_val = 0.55 + 0.18 * float(_TILE_STATIC_VALUE[t]) + 0.20 * rem
             if o == root_player:
-                sim_units_me += 1.0 + 0.25 * rem
+                sim_units_me += u_val
             else:
-                sim_units_opp += 1.0 + 0.25 * rem
+                sim_units_opp += u_val
 
     # Keep setup HQ HP intact if not placed on board yet
     if rules._has_hq_in_hand(state, root_player):
@@ -268,27 +271,42 @@ def eval_state(state, root_player: int) -> float:
 
     # 3. Combine components
     score = 0.0
-    # Realized HQ HP advantage
-    score += 12.0 * float(hp_me - hp_opp)
+    phase = int(state[defs.META_PHASE])
+    in_final = (phase == defs.PHASE_FINAL) or (phase == defs.PHASE_OVERTIME)
 
-    # Projected next-battle HQ damage & lethal threat
     dmg_to_opp = hp_opp - sim_hp_opp
     dmg_to_me = hp_me - sim_hp_me
-    score += 7.5 * float(dmg_to_opp - dmg_to_me)
 
-    if state[defs.META_PHASE] != defs.PHASE_SETUP:
+    if in_final:
+        # In FINAL / OVERTIME the next battle IS the game outcome: prioritize projected HQ HP heavily!
+        score += 14.0 * float(sim_hp_me - sim_hp_opp)
+        score += 2.0 * float(hp_me - hp_opp)
         if sim_hp_opp == 0 and sim_hp_me > 0:
-            score += 220.0
+            score += 400.0
         elif sim_hp_me == 0 and sim_hp_opp > 0:
-            score -= 220.0
-
-    # Projected surviving unit advantage
-    score += 2.6 * float(sim_units_me - sim_units_opp)
-
-    # Static board & hand value (guides setup, discards, and tile retention)
-    in_final = (state[defs.META_PHASE] == defs.PHASE_FINAL) or (state[defs.META_PHASE] == defs.PHASE_OVERTIME)
-    hand_diff = _hand_value(state, root_player, in_final) - _hand_value(state, opp, in_final)
-    score += pos_score + 0.45 * hand_diff
+            score -= 400.0
+        elif sim_hp_me > sim_hp_opp:
+            score += 18.0
+        elif sim_hp_me < sim_hp_opp:
+            score -= 18.0
+        score += 1.0 * float(sim_units_me - sim_units_opp)
+        hand_diff = _hand_value(state, root_player, True) - _hand_value(state, opp, True)
+        score += 0.35 * pos_score + 0.15 * hand_diff
+    else:
+        # Realized HQ HP advantage
+        score += 12.0 * float(hp_me - hp_opp)
+        # Projected next-battle HQ damage & lethal threat
+        score += 7.5 * float(dmg_to_opp - dmg_to_me)
+        if phase != defs.PHASE_SETUP:
+            if sim_hp_opp == 0 and sim_hp_me > 0:
+                score += 240.0
+            elif sim_hp_me == 0 and sim_hp_opp > 0:
+                score -= 240.0
+        # Projected surviving unit value advantage
+        score += 2.6 * float(sim_units_me - sim_units_opp)
+        # Static board & hand value (guides setup, discards, and tile retention)
+        hand_diff = _hand_value(state, root_player, False) - _hand_value(state, opp, False)
+        score += pos_score + 0.45 * hand_diff
 
     return score
 
@@ -316,6 +334,44 @@ def _select_top_k(scores, n: int, k: int, maximize: bool, out_indices) -> int:
     return m
 
 
+@njit(cache=True, nogil=True)
+def _is_substage(stage: int) -> bool:
+    """True for mid-action / mid-battle resolution stages that should not consume a full search ply."""
+    return stage >= defs.STAGE_SELECT_TARGET and stage != defs.STAGE_MULLIGAN
+
+
+@njit(cache=True, nogil=True)
+def _select_candidates(
+    actions, scores, n: int, beam_width: int, maximize: bool, stage: int, max_sel_force: int, out_indices
+) -> int:
+    """
+    Pick top `beam_width` actions by 1-ply score, PLUS in STAGE_PLACE always preserve
+    ACT_TOKEN, ACT_END, and up to `max_sel_force` ACT_SELECT (Transport/Mobility) moves
+    so multi-step actions are not pruned before their sub-stage resolves!
+    """
+    m = _select_top_k(scores, n, beam_width, maximize, out_indices)
+    if stage != defs.STAGE_PLACE:
+        return m
+    cap = len(out_indices)
+    sel_added = 0
+    for i in range(n):
+        if m >= cap:
+            break
+        kind = int(actions[i, defs.ACT_KIND])
+        if kind == defs.ACT_TOKEN or kind == defs.ACT_END or (kind == defs.ACT_SELECT and sel_added < max_sel_force):
+            already = False
+            for j in range(m):
+                if out_indices[j] == i:
+                    already = True
+                    break
+            if not already:
+                out_indices[m] = i
+                m += 1
+                if kind == defs.ACT_SELECT:
+                    sel_added += 1
+    return m
+
+
 # Note: recursive JIT functions must NOT use cache=True on Windows (Numba ASLR crash on .nbc reload)
 @njit(nogil=True)
 def _beam_search_value(
@@ -323,6 +379,9 @@ def _beam_search_value(
     root_player: int,
     depth: int,
     beam_width: int,
+    alpha: float,
+    beta: float,
+    ext_left: int,
 ) -> float:
     if depth <= 0 or state[defs.META_DONE] != 0:
         return eval_state(state, root_player)
@@ -333,6 +392,8 @@ def _beam_search_value(
         return eval_state(state, root_player)
 
     maximize = int(state[defs.META_PLAYER]) == root_player
+    cur_stage = int(state[defs.META_STAGE])
+    cur_sub = _is_substage(cur_stage)
     alive_buf = np.empty(defs.N_CELLS, dtype=np.int8)
     prebattle = np.empty((defs.N_CELLS, defs.CELL_BYTES), dtype=np.int8)
     dummy_log = np.empty((0, defs.LOG_COLS), dtype=np.int16)
@@ -344,7 +405,8 @@ def _beam_search_value(
         rules.apply_action(state, actions[i], child, alive_buf, prebattle, dummy_log)
         one_ply_scores[i] = eval_state(child, root_player)
 
-    if depth == 1:
+    # At leaf (depth == 1): only continue recursing if we are ALREADY inside an unfinished sub-stage!
+    if depth == 1 and (not cur_sub or ext_left <= 0):
         best = one_ply_scores[0]
         for i in range(1, n):
             v = one_ply_scores[i]
@@ -352,16 +414,39 @@ def _beam_search_value(
                 best = v
         return float(best)
 
-    top_idx = np.empty(beam_width, dtype=np.int32)
-    m = _select_top_k(one_ply_scores, n, beam_width, maximize, top_idx)
+    bw = beam_width
+    if cur_sub:
+        bw = 4 if depth <= 1 else (6 if beam_width > 6 else beam_width)
+    max_sel = 2 if depth >= 2 else 0
+    top_idx = np.empty(bw + 8, dtype=np.int32)
+    m = _select_candidates(actions, one_ply_scores, n, bw, maximize, cur_stage, max_sel, top_idx)
 
     best_val = -1e30 if maximize else 1e30
     for slot in range(m):
         act_i = top_idx[slot]
         rules.apply_action(state, actions[act_i], child, alive_buf, prebattle, dummy_log)
-        val = _beam_search_value(child, root_player, depth - 1, beam_width)
-        if (maximize and val > best_val) or ((not maximize) and val < best_val):
-            best_val = val
+        c_sub = _is_substage(int(child[defs.META_STAGE]))
+        if c_sub and ext_left > 0 and (depth >= 2 or cur_sub):
+            val = _beam_search_value(child, root_player, depth, beam_width, alpha, beta, ext_left - 1)
+        elif depth <= 1:
+            val = float(one_ply_scores[act_i])
+        else:
+            val = _beam_search_value(child, root_player, depth - 1, beam_width, alpha, beta, ext_left)
+
+        if maximize:
+            if val > best_val:
+                best_val = val
+            if best_val > alpha:
+                alpha = best_val
+            if alpha >= beta:
+                break
+        else:
+            if val < best_val:
+                best_val = val
+            if best_val < beta:
+                beta = best_val
+            if alpha >= beta:
+                break
 
     return best_val
 
@@ -376,12 +461,13 @@ def _choose_beam_action(
     out_action,
 ) -> float:
     """
-    Pick the best action for `state[META_PLAYER]` using `depth`-ply beam search
-    over `eval_state`. Randomizes undrawn piles on a local copy first for fairness.
+    Pick the best action for `state[META_PLAYER]` using `depth`-ply alpha-beta beam search
+    with sub-stage resolution over `eval_state`. Randomizes undrawn piles first for fairness.
     """
     root = state.copy()
     _randomize_both_undrawn(root, seed)
     root_player = int(root[defs.META_PLAYER])
+    cur_stage = int(root[defs.META_STAGE])
 
     actions = np.empty((defs.MAX_LEGAL_ACTIONS, defs.ACTION_LEN), dtype=np.int8)
     n = rules.legal_actions(root, actions)
@@ -422,34 +508,32 @@ def _choose_beam_action(
             out_action[k] = actions[best_i, k]
         return float(best_val)
 
-    # Keep top `beam_width` actions PLUS always ensure ACT_TOKEN / ACT_END are considered
-    top_idx = np.empty(beam_width + 4, dtype=np.int32)
-    m = _select_top_k(one_ply_scores, n, beam_width, True, top_idx)
-
-    for i in range(n):
-        kind = actions[i, defs.ACT_KIND]
-        if kind == defs.ACT_TOKEN or kind == defs.ACT_END:
-            already = False
-            for j in range(m):
-                if top_idx[j] == i:
-                    already = True
-                    break
-            if not already and m < len(top_idx):
-                top_idx[m] = i
-                m += 1
+    # Keep top `beam_width` actions PLUS always ensure ACT_TOKEN / ACT_END / top ACT_SELECT are considered
+    top_idx = np.empty(beam_width + 8, dtype=np.int32)
+    m = _select_candidates(actions, one_ply_scores, n, beam_width, True, cur_stage, 4, top_idx)
 
     best_i = top_idx[0]
     best_val = -1e30
+    alpha = -1e30
+    beta = 1e30
+    max_ext = 3
+
     for slot in range(m):
         act_i = top_idx[slot]
         rules.apply_action(root, actions[act_i], child, alive_buf, prebattle, dummy_log)
-        val = _beam_search_value(child, root_player, depth - 1, beam_width)
+        c_sub = _is_substage(int(child[defs.META_STAGE]))
+        if c_sub:
+            val = _beam_search_value(child, root_player, depth, beam_width, alpha, beta, max_ext - 1)
+        else:
+            val = _beam_search_value(child, root_player, depth - 1, beam_width, alpha, beta, max_ext)
         if jitter > 0.0:
             u = float(erng.next_u64(s) & np.uint64(0xFFFF)) / 65535.0
             val += (2.0 * u - 1.0) * jitter
         if val > best_val:
             best_val = val
             best_i = act_i
+        if best_val > alpha:
+            alpha = best_val
 
     for k in range(defs.ACTION_LEN):
         out_action[k] = actions[best_i, k]

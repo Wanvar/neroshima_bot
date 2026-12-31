@@ -21,6 +21,7 @@ from ..tiles import (
     HAS_MELEE,
     HAS_RANGED,
     HP,
+    IS_CLOWN,
     IS_HQ,
     IS_MOBILE,
     IS_PLACEABLE,
@@ -172,7 +173,8 @@ def _copy_cells(src, dst):
 @njit(cache=True, nogil=True)
 def _clear_turn_flags(cells):
     for c in range(defs.N_CELLS):
-        cells[c, defs.COL_FLAGS] &= ~defs.CFLAG_TURN_CLEAR_MASK
+        fl = (int(cells[c, defs.COL_FLAGS]) & 0xFF) & (~defs.CFLAG_TURN_CLEAR_MASK & 0xFF)
+        cells[c, defs.COL_FLAGS] = fl - 256 if fl >= 128 else fl
 
 
 # --------------------------------------------------------------------------- #
@@ -194,14 +196,14 @@ def _unit_has_move_dst(cells, src: int) -> bool:
 
 @njit(cache=True, nogil=True)
 def _can_board_move(cells, c: int, player: int, is_netted, has_transport) -> bool:
-    """True if `c` is a friendly non-netted unit or HQ with an unused Mobility or Transport move."""
+    """True if `c` is a friendly non-netted tile (Unit, HQ, or Module) with an unused Mobility or Transport move."""
     if cells[c, defs.COL_OWNER] != player or is_netted[c] != 0:
         return False
     t = cells[c, defs.COL_TYPE]
     cat = CATEGORY[t]
-    if cat != CAT_UNIT and cat != CAT_HQ:
+    if cat != CAT_UNIT and cat != CAT_HQ and cat != CAT_MODULE:
         return False
-    flags = int(cells[c, defs.COL_FLAGS])
+    flags = int(cells[c, defs.COL_FLAGS]) & 0xFF
     avail_tr = has_transport[c] != 0 and (flags & defs.CFLAG_USED_TRANSPORT) == 0
     avail_mob = IS_MOBILE[t] != 0 and (flags & defs.CFLAG_USED_MOBILITY) == 0
     if not (avail_tr or avail_mob):
@@ -234,7 +236,7 @@ def _pusher_valid_enemies(cells, pusher: int, player: int, is_netted, out_enemie
     """
     NH 3.0 p. 7, 11, 12:
       * Pusher: ANY own non-netted board tile (HQ, Warrior, or Module).
-      * Target: adjacent non-netted enemy tile (Warrior or Module, never HQ) with >=1 push dst.
+      * Target: adjacent non-netted enemy tile (HQ, Warrior, or Module) with >=1 push dst.
     """
     if cells[pusher, defs.COL_OWNER] != player or is_netted[pusher] != 0:
         return 0
@@ -247,7 +249,7 @@ def _pusher_valid_enemies(cells, pusher: int, player: int, is_netted, out_enemie
         nb = board.NEIGHBORS[pusher, d]
         if nb < 0 or cells[nb, defs.COL_OWNER] != enemy:
             continue
-        if IS_HQ[cells[nb, defs.COL_TYPE]] or is_netted[nb] != 0:
+        if is_netted[nb] != 0:
             continue
         if _push_dst_cells(cells, pusher, nb, tmp_dst) > 0:
             out_enemies[cnt] = nb
@@ -1307,7 +1309,10 @@ def step_action(state, action, alive_buffer, prebattle_cells, log, log_start: in
         if nt == 1:
             in_battle = int(state[defs.META_BATTLE_INIT]) >= 0
             rnd = int(state[defs.META_BATTLE_INIT]) if in_battle else 0
-            log_pos = battle.apply_medic_save(cells, pending, m_cell, int(tgts[0]), rnd, log, log_pos, cap)
+            log_pos = battle.apply_medic_save(
+                cells, pending, m_cell, int(tgts[0]), rnd,
+                is_netted, bm, br, bi, ea, mo, in_battle, log, log_pos, cap,
+            )
             if in_battle:
                 finished, log_pos = battle.battle_resume(state, log, log_pos)
                 if finished:
@@ -1327,9 +1332,23 @@ def step_action(state, action, alive_buffer, prebattle_cells, log, log_start: in
         m_cell = int(state[defs.META_SRC_CELL])
         u_cell = int(action[defs.ACT_CELL])
         pending = _pending_view(state)
+        is_netted = np.empty(defs.N_CELLS, dtype=np.int8)
+        bm = np.empty(defs.N_CELLS, dtype=np.int8)
+        br = np.empty(defs.N_CELLS, dtype=np.int8)
+        bi = np.empty(defs.N_CELLS, dtype=np.int8)
+        ht = np.empty(defs.N_CELLS, dtype=np.int8)
+        hm = np.empty(defs.N_CELLS, dtype=np.int8)
+        hq = np.empty(defs.N_CELLS, dtype=np.int8)
+        ea = np.empty(defs.N_CELLS, dtype=np.int8)
+        mo = np.empty(defs.N_CELLS, dtype=np.int8)
+        hr = np.empty(3, dtype=np.int8)
+        battle.compute_board_modifiers(cells, is_netted, bm, br, bi, ht, hm, hq, ea, mo, hr)
         in_battle = int(state[defs.META_BATTLE_INIT]) >= 0
         rnd = int(state[defs.META_BATTLE_INIT]) if in_battle else 0
-        log_pos = battle.apply_medic_save(cells, pending, m_cell, u_cell, rnd, log, log_pos, cap)
+        log_pos = battle.apply_medic_save(
+            cells, pending, m_cell, u_cell, rnd,
+            is_netted, bm, br, bi, ea, mo, in_battle, log, log_pos, cap,
+        )
         if in_battle:
             finished, log_pos = battle.battle_resume(state, log, log_pos)
             if finished:
@@ -1343,13 +1362,19 @@ def step_action(state, action, alive_buffer, prebattle_cells, log, log_start: in
     # --- 11. STAGE_QM_CHOICE (Resumable battle) ---
     if stage == defs.STAGE_QM_CHOICE:
         uc = int(state[defs.META_AUX_CELL])
-        cells[uc, defs.COL_FLAGS] |= defs.CFLAG_QM_DONE
+        fl = int(cells[uc, defs.COL_FLAGS]) & 0xFF
         if kind == defs.ACT_MOVE:
             conv_dir = int(action[defs.ACT_ROT])
-            cells[uc, defs.COL_FLAGS] = (
-                (int(cells[uc, defs.COL_FLAGS]) & ~defs.CFLAG_QM_DIR_MASK)
-                | ((conv_dir + 1) << defs.CFLAG_QM_DIR_SHIFT)
-            )
+            fl = (fl | defs.CFLAG_QM_DONE) & ~defs.CFLAG_QM_DIR_MASK
+            fl |= (conv_dir + 1) << defs.CFLAG_QM_DIR_SHIFT
+        else:
+            # Skipping Quartermaster (ACT_END) only skips the current initiative phase;
+            # on multi-init units, QM stays available in later phases until actually used!
+            if IS_CLOWN[cells[uc, defs.COL_TYPE]] != 0:
+                fl |= defs.CFLAG_QM_DONE
+            else:
+                fl = (fl & ~defs.CFLAG_QM_DIR_MASK) | (defs.CFLAG_QM_SKIP_RAW << defs.CFLAG_QM_DIR_SHIFT)
+        cells[uc, defs.COL_FLAGS] = fl - 256 if fl >= 128 else fl
         finished, log_pos = battle.battle_resume(state, log, log_pos)
         if finished:
             return _after_battle_finished(state, prebattle_cells, log, log_pos)
@@ -1361,10 +1386,9 @@ def step_action(state, action, alive_buffer, prebattle_cells, log, log_start: in
         done_bit = defs.BFLAG_CLOWN_P1_DONE if player == defs.OWNER_P1 else defs.BFLAG_CLOWN_P2_DONE
         state[defs.META_BATTLE_FLAGS] = int(state[defs.META_BATTLE_FLAGS]) | done_bit
         if kind == defs.ACT_SELECT:
-            cells[cc, defs.COL_FLAGS] = (
-                (int(cells[cc, defs.COL_FLAGS]) & ~defs.CFLAG_QM_DIR_MASK)
-                | (defs.CFLAG_CLOWN_EXPLODE_RAW << defs.CFLAG_QM_DIR_SHIFT)
-            )
+            fl = (int(cells[cc, defs.COL_FLAGS]) & 0xFF) & ~defs.CFLAG_QM_DIR_MASK
+            fl |= defs.CFLAG_CLOWN_EXPLODE_RAW << defs.CFLAG_QM_DIR_SHIFT
+            cells[cc, defs.COL_FLAGS] = fl - 256 if fl >= 128 else fl
         finished, log_pos = battle.battle_resume(state, log, log_pos)
         if finished:
             return _after_battle_finished(state, prebattle_cells, log, log_pos)

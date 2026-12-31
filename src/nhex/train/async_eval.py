@@ -313,10 +313,17 @@ class AsyncEvaluatorClient:
             self.best_s3_score = max(self.best_s3_score, best_s3)
             self.best_overall_score = max(self.best_overall_score, best_ov)
 
+        osr_mid = res.get("osr_mid")
+        osr_s3 = res.get("osr_s3")
+        osr_b = res.get("osr_best")
+        z_b = res.get("z_best")
+        mid_osr_s = f"(OSR {float(osr_mid):3.0f}%)" if osr_mid is not None else ""
+        s3_osr_s = f"(OSR {float(osr_s3):3.0f}%)" if osr_s3 is not None else ""
+
         if res.get("is_baseline"):
             self.log_fn(
                 f"  [AsyncEval it=00 BASELINE ({n_g}g, {sec:.1f}s)] "
-                f"vs{mid_lbl}={vs_mid:5.1f}% | vsS3={vs_s3:5.1f}% | overall={overall:5.1f}%"
+                f"vs{mid_lbl}={vs_mid:5.1f}%{mid_osr_s} | vsS3={vs_s3:5.1f}%{s3_osr_s} | overall={overall:5.1f}%"
             )
         else:
             tags = ""
@@ -324,10 +331,15 @@ class AsyncEvaluatorClient:
                 tags += " *PROMOTED*"
             if champion:
                 tags += " *CHAMP*"
-            vs_b_str = f" vsBest={float(vs_b):5.1f}%" if vs_b is not None else ""
+            b_osr_s = (
+                f"(OSR {float(osr_b):3.0f}%,Z={float(z_b):+.1f})"
+                if (osr_b is not None and z_b is not None)
+                else ""
+            )
+            vs_b_str = f" vsBest={float(vs_b):5.1f}%{b_osr_s}" if vs_b is not None else ""
             self.log_fn(
                 f"  [AsyncEval it={it:02d} ({n_g}g, {sec:.1f}s, q={self.queue.qsize()})] "
-                f"vs{mid_lbl}={vs_mid:5.1f}% | vsS3={vs_s3:5.1f}% | overall={overall:5.1f}% |{vs_b_str}{tags}"
+                f"vs{mid_lbl}={vs_mid:5.1f}%{mid_osr_s} | vsS3={vs_s3:5.1f}%{s3_osr_s} | overall={overall:5.1f}% |{vs_b_str}{tags}"
             )
 
         with self.eval_csv_path.open("a", newline="", encoding="utf-8") as f:
@@ -531,6 +543,8 @@ def _worker_main() -> None:
 
         # 3. vs Best (skipped for baseline iter 0)
         vs_best_pct: float | None = None
+        osr_best_pct: float | None = None
+        z_best_val: float | None = None
         promoted = False
         champion = False
         if is_baseline:
@@ -559,6 +573,8 @@ def _worker_main() -> None:
             )
             r_b = play_match_batched(cand_bot, best_bot, n_games=args.eval_games, seed=9900 + it * 31)
             vs_best_pct = r_b.score_a * 100.0
+            osr_best_pct = r_b.outsmart_ratio * 100.0
+            z_best_val = r_b.penta_z
 
             if r_s3.score_a > best_s3_score:
                 best_s3_score = r_s3.score_a
@@ -619,10 +635,14 @@ def _worker_main() -> None:
             "eval_games": args.eval_games,
             "sec": round(time.perf_counter() - t0, 1),
             "vs_mid": round(r_mid.score_a * 100.0, 2),
+            "osr_mid": round(r_mid.outsmart_ratio * 100.0, 2),
             "mid_label": anchor_label,
             "vs_s3": round(r_s3.score_a * 100.0, 2),
+            "osr_s3": round(r_s3.outsmart_ratio * 100.0, 2),
             "overall": round(overall_score * 100.0, 2),
             "vs_best": None if vs_best_pct is None else round(vs_best_pct, 2),
+            "osr_best": None if osr_best_pct is None else round(osr_best_pct, 2),
+            "z_best": None if z_best_val is None else round(z_best_val, 2),
             "promoted": promoted,
             "champion": champion,
             "best_s3_score": float(best_s3_score),

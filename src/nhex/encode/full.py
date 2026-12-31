@@ -521,7 +521,7 @@ def encode_single_state(
         owner = int(cells[c, defs.COL_OWNER])
         rot = int(cells[c, defs.COL_ROT])
         dmg = int(cells[c, defs.COL_DMG])
-        flags = int(cells[c, defs.COL_FLAGS])
+        flags = int(cells[c, defs.COL_FLAGS]) & 0xFF
         owner_slot = 0 if owner == me else 1
 
         avail_tr = 1 if ((not in_battle) and has_tr[c] != 0 and is_netted[c] == 0 and (flags & defs.CFLAG_USED_TRANSPORT) == 0) else 0
@@ -731,12 +731,12 @@ def rotate_state_c6(state, rot_step: int, out_state):
             r = int(state[src_off + defs.COL_ROT])
             out_state[dst_off + defs.COL_ROT] = (r + rot_step) % int(ROT_PERIOD[t])
             out_state[dst_off + defs.COL_DMG] = state[src_off + defs.COL_DMG]
-            fl = int(state[src_off + defs.COL_FLAGS])
+            fl = int(state[src_off + defs.COL_FLAGS]) & 0xFF
             qm_raw = (fl & defs.CFLAG_QM_DIR_MASK) >> defs.CFLAG_QM_DIR_SHIFT
             if 1 <= qm_raw <= defs.N_DIRS:
                 new_dir = ((qm_raw - 1) + rot_step) % defs.N_DIRS
                 fl = (fl & ~defs.CFLAG_QM_DIR_MASK) | ((new_dir + 1) << defs.CFLAG_QM_DIR_SHIFT)
-            out_state[dst_off + defs.COL_FLAGS] = fl
+            out_state[dst_off + defs.COL_FLAGS] = fl - 256 if fl >= 128 else fl
 
         # 2. Rotate PENDING_DMG[19]
         out_state[defs.PENDING_DMG_OFF + dst_c] = state[defs.PENDING_DMG_OFF + c]

@@ -5,6 +5,7 @@ and future neural / MCTS checkpoints.
 from __future__ import annotations
 
 import argparse
+import math
 import time
 from dataclasses import dataclass
 
@@ -39,6 +40,28 @@ def mask_hidden_states_batch(states: np.ndarray, rng: np.random.Generator) -> np
     return obs
 
 
+def _pentanomial_counts(game_scores: list[float]) -> tuple[int, int, int, int, int]:
+    """
+    Aggregate paired game scores for bot A (1.0=W, 0.5=D, 0.0=L) into
+    Pentanomial counts `(WW, WD, tie, DL, LL)` over pairs `(2k, 2k+1)`.
+    """
+    ww = wd = tie = dl = ll = 0
+    n_pairs = len(game_scores) // 2
+    for k in range(n_pairs):
+        ps = game_scores[2 * k] + game_scores[2 * k + 1]
+        if ps >= 1.75:
+            ww += 1
+        elif ps >= 1.25:
+            wd += 1
+        elif ps >= 0.75:
+            tie += 1
+        elif ps >= 0.25:
+            dl += 1
+        else:
+            ll += 1
+    return ww, wd, tie, dl, ll
+
+
 @dataclass
 class MatchResult:
     bot_a: str
@@ -52,16 +75,77 @@ class MatchResult:
     avg_turns: float
     ms_per_move_a: float
     ms_per_move_b: float
+    penta_ww: int = 0
+    penta_wd: int = 0
+    penta_tie: int = 0
+    penta_dl: int = 0
+    penta_ll: int = 0
 
     @property
     def score_a(self) -> float:
         return (self.wins_a + 0.5 * self.draws) / max(1, self.games)
 
+    @property
+    def n_pairs(self) -> int:
+        return self.penta_ww + self.penta_wd + self.penta_tie + self.penta_dl + self.penta_ll
+
+    @property
+    def decisive_pairs(self) -> int:
+        return self.penta_ww + self.penta_wd + self.penta_dl + self.penta_ll
+
+    @property
+    def outsmart_ratio(self) -> float:
+        """Fraction of decisive seat-swapped pairs (2:0 or 1.5:0.5 vs 0.5:1.5 or 0:2) won by bot A."""
+        dec = self.decisive_pairs
+        return (self.penta_ww + self.penta_wd) / dec if dec > 0 else 0.5
+
+    @property
+    def pentanomial(self) -> tuple[int, int, int, int, int]:
+        return (self.penta_ww, self.penta_wd, self.penta_tie, self.penta_dl, self.penta_ll)
+
+    @property
+    def penta_z(self) -> float:
+        """Pentanomial Z-score testing H0: E[pair_score] = 0.5 over normalized pair scores in {0, 0.25, 0.5, 0.75, 1}."""
+        n = self.n_pairs
+        if n <= 1:
+            return 0.0
+        mean = (
+            1.0 * self.penta_ww
+            + 0.75 * self.penta_wd
+            + 0.5 * self.penta_tie
+            + 0.25 * self.penta_dl
+        ) / n
+        ss = (
+            self.penta_ww * (1.0 - mean) ** 2
+            + self.penta_wd * (0.75 - mean) ** 2
+            + self.penta_tie * (0.5 - mean) ** 2
+            + self.penta_dl * (0.25 - mean) ** 2
+            + self.penta_ll * (0.0 - mean) ** 2
+        )
+        var = ss / (n - 1)
+        if var <= 0.0:
+            if abs(mean - 0.5) <= 1e-12:
+                return 0.0
+            # Zero sample variance on a 100% sweep (e.g. [5,0,0,0,0]): use H0 binomial SE
+            se = math.sqrt(0.25 / n)
+        else:
+            se = math.sqrt(var / n)
+        return (mean - 0.5) / se if se > 1e-12 else 0.0
+
     def summary(self) -> str:
+        penta_str = ""
+        if self.n_pairs > 0:
+            pw = self.penta_ww + self.penta_wd
+            penta_str = (
+                f"OSR: {self.outsmart_ratio * 100:5.1f}% ({pw}/{self.decisive_pairs}) "
+                f"Penta=[{self.penta_ww},{self.penta_wd},{self.penta_tie},{self.penta_dl},{self.penta_ll}] "
+                f"Z={self.penta_z:+4.2f} | "
+            )
         return (
             f"{self.bot_a:20s} vs {self.bot_b:20s} | "
             f"W/D/L: {self.wins_a:3d}/{self.draws:2d}/{self.wins_b:3d} "
             f"({self.score_a * 100:5.1f}%) | "
+            f"{penta_str}"
             f"HQ HP: {self.avg_hp_a:4.1f} vs {self.avg_hp_b:4.1f} | "
             f"turns: {self.avg_turns:4.1f} | "
             f"ms/move: {self.ms_per_move_a:5.2f} / {self.ms_per_move_b:5.2f}"
@@ -149,6 +233,7 @@ def play_match(
     time_b = 0.0
     moves_a = 0
     moves_b = 0
+    game_scores: list[float] = []
 
     for g in range(n_games):
         pair_seed = seed + (g // 2) * 17 + 1
@@ -162,10 +247,13 @@ def play_match(
             moves_b += m2
             if w == defs.OWNER_P1:
                 wins_a += 1
+                game_scores.append(1.0)
             elif w == defs.OWNER_P2:
                 wins_b += 1
+                game_scores.append(0.0)
             else:
                 draws += 1
+                game_scores.append(0.5)
         else:
             w, hp1, hp2, turns, t1, t2, m1, m2 = play_game(bot_b, bot_a, pair_seed, rng, validate=validate)
             hp_a, hp_b = hp2, hp1
@@ -175,15 +263,19 @@ def play_match(
             moves_b += m1
             if w == defs.OWNER_P2:
                 wins_a += 1
+                game_scores.append(1.0)
             elif w == defs.OWNER_P1:
                 wins_b += 1
+                game_scores.append(0.0)
             else:
                 draws += 1
+                game_scores.append(0.5)
 
         sum_hp_a += hp_a
         sum_hp_b += hp_b
         sum_turns += turns
 
+    ww, wd, tie, dl, ll = _pentanomial_counts(game_scores)
     return MatchResult(
         bot_a=bot_a.name,
         bot_b=bot_b.name,
@@ -196,6 +288,11 @@ def play_match(
         avg_turns=sum_turns / max(1, n_games),
         ms_per_move_a=(time_a * 1000.0) / max(1, moves_a),
         ms_per_move_b=(time_b * 1000.0) / max(1, moves_b),
+        penta_ww=ww,
+        penta_wd=wd,
+        penta_tie=tie,
+        penta_dl=dl,
+        penta_ll=ll,
     )
 
 
@@ -280,6 +377,7 @@ def play_match_batched(
 
     wins_a = draws = wins_b = 0
     sum_hp_a = sum_hp_b = sum_turns = 0
+    game_scores: list[float] = []
     for g in range(n_games):
         if states[g, defs.META_DONE] == 0:
             raise RuntimeError(f"Batched game {g} did not terminate within 500 actions")
@@ -292,20 +390,27 @@ def play_match_batched(
             sum_hp_b += hp2
             if w == defs.OWNER_P1:
                 wins_a += 1
+                game_scores.append(1.0)
             elif w == defs.OWNER_P2:
                 wins_b += 1
+                game_scores.append(0.0)
             else:
                 draws += 1
+                game_scores.append(0.5)
         else:
             sum_hp_a += hp2
             sum_hp_b += hp1
             if w == defs.OWNER_P2:
                 wins_a += 1
+                game_scores.append(1.0)
             elif w == defs.OWNER_P1:
                 wins_b += 1
+                game_scores.append(0.0)
             else:
                 draws += 1
+                game_scores.append(0.5)
 
+    ww, wd, tie, dl, ll = _pentanomial_counts(game_scores)
     return MatchResult(
         bot_a=bot_a.name,
         bot_b=bot_b.name,
@@ -318,6 +423,11 @@ def play_match_batched(
         avg_turns=sum_turns / max(1, n_games),
         ms_per_move_a=(time_a * 1000.0) / max(1, moves_a),
         ms_per_move_b=(time_b * 1000.0) / max(1, moves_b),
+        penta_ww=ww,
+        penta_wd=wd,
+        penta_tie=tie,
+        penta_dl=dl,
+        penta_ll=ll,
     )
 
 

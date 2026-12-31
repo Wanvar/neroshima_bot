@@ -1269,7 +1269,8 @@ def main() -> None:
                 b_ov = 0.5 * (b_mid.score_a + b_s3.score_a)
                 log(
                     f"[Iter 00/{args.iterations:02d}] Baseline Arena ({args.eval_games}g) -> "
-                    f"vs{mid_label}={b_mid.score_a*100:5.1f}% | vsS3={b_s3.score_a*100:5.1f}% | overall={b_ov*100:5.1f}%"
+                    f"vs{mid_label}={b_mid.score_a*100:5.1f}%(OSR {b_mid.outsmart_ratio*100:4.0f}%) | "
+                    f"vsS3={b_s3.score_a*100:5.1f}%(OSR {b_s3.outsmart_ratio*100:4.0f}%) | overall={b_ov*100:5.1f}%"
                 )
                 best_s3_score = b_s3.score_a
                 best_overall_score = b_ov
@@ -1459,6 +1460,7 @@ def main() -> None:
             )
 
             vs_heur = vs_s2 = vs_s3 = vs_best = float("nan")
+            osr_s2 = osr_s3 = osr_best = z_best = float("nan")
             promoted = False
             champion = False
             eval_queued_tag = ""
@@ -1522,6 +1524,10 @@ def main() -> None:
                     vs_s2 = r_s2.score_a * 100.0
                     vs_s3 = r_s3.score_a * 100.0
                     vs_best = r_b.score_a * 100.0
+                    osr_s2 = r_s2.outsmart_ratio * 100.0
+                    osr_s3 = r_s3.outsmart_ratio * 100.0
+                    osr_best = r_b.outsmart_ratio * 100.0
+                    z_best = r_b.penta_z
 
                     if r_s3.score_a > best_s3_score:
                         best_s3_score = r_s3.score_a
@@ -1573,7 +1579,9 @@ def main() -> None:
 
             promo_tag = (" *PROMOTED*" if promoted else "") + (" *CHAMP*" if champion else "")
             eval_str = (
-                f" | vs{mid_label}={vs_s2:4.1f}% vsS3={vs_s3:4.1f}% overall={vs_heur:4.1f}% vsBest={vs_best:4.1f}%{promo_tag}"
+                f" | vs{mid_label}={vs_s2:4.1f}%(OSR {osr_s2:3.0f}%) "
+                f"vsS3={vs_s3:4.1f}%(OSR {osr_s3:3.0f}%) overall={vs_heur:4.1f}% "
+                f"vsBest={vs_best:4.1f}%(OSR {osr_best:3.0f}%,Z={z_best:+.1f}){promo_tag}"
                 if not np.isnan(vs_s2)
                 else eval_queued_tag
             )

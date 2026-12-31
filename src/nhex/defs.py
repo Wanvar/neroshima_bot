@@ -58,23 +58,31 @@ COL_DMG = 3
 COL_FLAGS = 4
 CELL_BYTES = 5
 
-# Per-cell dynamic bitflags stored in COL_FLAGS (int8, bits 0..6 safe signed):
-#   bit 0     : CFLAG_USED_MOBILITY outside battle; CFLAG_ACTED_BATTLE during battle
-#               (safe because every NH 3.0 battle ends the active turn & clears turn flags)
-#   bit 1     : unit already used a Transport-granted move this turn
-#   bit 2     : unit already resolved its Quartermaster choice in current battle
-#   bit 3     : unit was already saved by a Medic on current initiative level
-#   bits 4..6 : Quartermaster conversion dir+1 (0 = none, 1..6 = dir 0..5, 7 = Clown explode!)
+# Per-cell dynamic bitflags stored in COL_FLAGS (raw 8-bit mask in int8):
+#   Outside battle:
+#     bit 0     : CFLAG_USED_MOBILITY (unit already used innate Mobility this turn)
+#     bit 1     : CFLAG_USED_TRANSPORT (tile already used a Transport move this turn)
+#   During battle (every battle ends the active turn, so all 8 bits clear at battle start & end):
+#     bit 0     : CFLAG_ACT_SLOT0 (1st natural attack slot already used in this battle)
+#     bit 1     : CFLAG_ACT_SLOT1 (2nd natural attack slot already used in this battle)
+#     bit 2     : CFLAG_QM_DONE (Quartermaster conversion USED -> locked for rest of battle)
+#     bit 3     : CFLAG_MEDIC_SAVED (pending damage reached 0 via Medic on current level, or exploding Clown)
+#     bits 4..6 : CFLAG_QM_DIR_MASK (0 = none, 1..6 = QM dir 0..5, 7 = Clown explode OR non-Clown QM skip for current phase)
+#     bit 7     : CFLAG_ACT_EXTRA (extra attack from Mother / Outpost HQ already used in this battle)
 CFLAG_USED_MOBILITY = 1 << 0
-CFLAG_ACTED_BATTLE = 1 << 0
+CFLAG_ACT_SLOT0 = 1 << 0
+CFLAG_ACTED_BATTLE = CFLAG_ACT_SLOT0
 CFLAG_USED_TRANSPORT = 1 << 1
+CFLAG_ACT_SLOT1 = 1 << 1
 CFLAG_QM_DONE = 1 << 2
 CFLAG_MEDIC_SAVED = 1 << 3
 CFLAG_QM_DIR_SHIFT = 4
 CFLAG_QM_DIR_MASK = 0x70
 CFLAG_CLOWN_EXPLODE_RAW = 7
+CFLAG_QM_SKIP_RAW = 7
+CFLAG_ACT_EXTRA = 1 << 7
 CFLAG_TURN_CLEAR_MASK = CFLAG_USED_MOBILITY | CFLAG_USED_TRANSPORT
-CFLAG_BATTLE_CLEAR_MASK = CFLAG_ACTED_BATTLE | CFLAG_QM_DONE | CFLAG_MEDIC_SAVED | CFLAG_QM_DIR_MASK
+CFLAG_BATTLE_CLEAR_MASK = 0xFF
 
 # Per-battle bitflags in META_BATTLE_FLAGS (cleared at start of every initiative segment)
 BFLAG_CLOWN_P1_DONE = 1 << 0

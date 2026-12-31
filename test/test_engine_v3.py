@@ -851,6 +851,222 @@ def test_12_outpost_hq_saboteur_recon_scoper():
     print("[PASS] 12. Outpost: HQ extra_act, Saboteur (-1 init), Recon Center (2-hex move), Scoper (hijack Officer & Medic)")
 
 
+def test_13_six_nh30_rule_fixes_and_pentanomial():
+    from src.nhex.bots.arena import MatchResult
+
+    def _dir_to(src: int, dst: int) -> int:
+        for d in range(6):
+            if int(board.NEIGHBORS[src, d]) == dst:
+                return d
+        raise ValueError(f"{src} not adjacent to {dst}")
+
+    # 1. Push Back on non-netted enemy HQ (legal) vs netted enemy HQ (illegal)
+    g_phq = _make_play_state(army1=defs.ARMY_HEGEMONY, army2=defs.ARMY_BORGO)
+    _put(g_phq, 14, "heg_hq", defs.OWNER_P1)
+    _put(g_phq, 15, "heg_the_boss", defs.OWNER_P1, rot=0)  # adjacent to 12 (Borgo HQ)
+    _put(g_phq, 12, "bor_hq", defs.OWNER_P2)               # neighbor of 15, push dsts behind 12 are empty!
+    _set_hand(g_phq, defs.OWNER_P1, ["push_back"])
+    assert g_phq.check_action(token_action(0)) is None, "Push Back onto non-netted enemy HQ must be LEGAL!"
+    g_phq.step(token_action(0))
+    # Both 14 (HQ) and 15 (Boss) are adjacent to 12? Check: 14 neighbors include 12? Let's just pick Boss (15) if STAGE_PUSH_SRC!
+    if g_phq.stage == defs.STAGE_PUSH_SRC:
+        g_phq.step(cell_action(15))
+    if g_phq.stage == defs.STAGE_PUSH_ENEMY:
+        g_phq.step(cell_action(12))
+    assert g_phq.stage == defs.STAGE_PUSH_DST and g_phq.current_player == defs.OWNER_P2
+    dst_hq = int(g_phq.legal_actions()[0][defs.ACT_CELL])
+    g_phq.step(cell_action(dst_hq))
+    assert g_phq.cells[12, defs.COL_TYPE] == defs.T_NONE
+    assert g_phq.cells[dst_hq, defs.COL_TYPE] == TILE_ID["bor_hq"] and g_phq.cells[dst_hq, defs.COL_OWNER] == defs.OWNER_P2
+
+    # Netted enemy HQ CANNOT be pushed!
+    g_phq_net = _make_play_state(army1=defs.ARMY_HEGEMONY, army2=defs.ARMY_BORGO)
+    _put(g_phq_net, 18, "heg_hq", defs.OWNER_P1)
+    _put(g_phq_net, 15, "heg_net_fighter", defs.OWNER_P1, rot=_dir_to(15, 12))
+    _put(g_phq_net, 12, "bor_hq", defs.OWNER_P2)
+    _set_hand(g_phq_net, defs.OWNER_P1, ["push_back"])
+    assert g_phq_net.check_action(token_action(0)) is not None, "Netted enemy HQ must NOT be pushable!"
+
+    # 2. Transport moves adjacent friendly Module & HQ (NOT self, NOT netted!)
+    g_tr = _make_play_state(army1=defs.ARMY_HEGEMONY, army2=defs.ARMY_BORGO)
+    _put(g_tr, 9, "heg_transport", defs.OWNER_P1, rot=0)       # transport to ALL 6 neighbors
+    _put(g_tr, 4, "heg_officer_1", defs.OWNER_P1, rot=0)       # friendly Module -> MUST be movable!
+    _put(g_tr, 14, "heg_hq", defs.OWNER_P1, rot=0)             # friendly HQ -> MUST be movable!
+    _put(g_tr, 6, "heg_officer_2", defs.OWNER_P1, rot=0)       # friendly Module netted by P2 -> BLOCKED!
+    _put(g_tr, 1, "bor_net_fighter", defs.OWNER_P2, rot=_dir_to(1, 6))
+    _put(g_tr, 18, "bor_hq", defs.OWNER_P2)
+    leg_sel = {int(a[defs.ACT_CELL]) for a in g_tr.legal_actions() if int(a[defs.ACT_KIND]) == defs.ACT_SELECT}
+    assert 4 in leg_sel, f"Transport must move adjacent friendly Module (cell 4)! got {sorted(leg_sel)}"
+    assert 14 in leg_sel, f"Transport must move adjacent friendly HQ (cell 14)! got {sorted(leg_sel)}"
+    assert 9 not in leg_sel, f"Transport must NOT move itself (cell 9)! got {sorted(leg_sel)}"
+    assert 6 not in leg_sel, f"Transport must NOT move netted Module (cell 6)! got {sorted(leg_sel)}"
+
+    # 3. Medic saves friendly Module (e.g. against Sniper)
+    g_mm = _make_play_state(army1=defs.ARMY_HEGEMONY, army2=defs.ARMY_BORGO)
+    _put(g_mm, 18, "heg_hq", defs.OWNER_P1)
+    _put(g_mm, 5, "bor_hq", defs.OWNER_P2)
+    _put(g_mm, 9, "bor_officer", defs.OWNER_P2, rot=0)         # Module (1 HP)
+    _put(g_mm, 4, "bor_medic", defs.OWNER_P2, rot=_dir_to(4, 9))
+    _set_hand(g_mm, defs.OWNER_P1, ["sniper"])
+    g_mm.step(token_action(0))
+    g_mm.step(cell_action(9))  # Sniper hits Module @ 9 -> Medic @ 4 saves Module!
+    assert g_mm.cells[9, defs.COL_TYPE] == TILE_ID["bor_officer"], "Medic MUST save connected friendly Module!"
+    assert g_mm.cells[4, defs.COL_TYPE] == defs.T_NONE, "Medic must be sacrificed!"
+
+    # 4. Medic Chain U <- M1 <- M2 (NH 3.0 p. 12): M2 is discarded instead of M1!
+    g_ch = _make_play_state(army1=defs.ARMY_HEGEMONY, army2=defs.ARMY_OUTPOST)
+    _put(g_ch, 0, "heg_hq", defs.OWNER_P1)   # far from 14 & 17 so HQ melee does not hit M1/M2!
+    _put(g_ch, 5, "out_hq", defs.OWNER_P2)
+    _put(g_ch, 9, "out_commando", defs.OWNER_P2, rot=0)        # U @ 9
+    _put(g_ch, 14, "out_medic", defs.OWNER_P2, rot=_dir_to(14, 9))   # M1 @ 14 -> protects U @ 9
+    _put(g_ch, 17, "out_medic", defs.OWNER_P2, rot=_dir_to(17, 14))  # M2 @ 17 -> protects M1 @ 14
+    _put(g_ch, 4, "heg_ganger", defs.OWNER_P1, rot=_dir_to(4, 9))    # hits U @ 9 (1 dmg, init 3)
+    _set_hand(g_ch, defs.OWNER_P1, ["battle"])
+    g_ch.step(token_action(0))
+    assert g_ch.cells[9, defs.COL_TYPE] == TILE_ID["out_commando"], "U @ 9 must survive!"
+    assert g_ch.cells[14, defs.COL_TYPE] == TILE_ID["out_medic"], "M1 @ 14 MUST stay on board in U <- M1 <- M2 chain!"
+    assert g_ch.cells[17, defs.COL_TYPE] == defs.T_NONE, "M2 @ 17 MUST be discarded in U <- M1 <- M2 chain!"
+
+    # 5. Medic cancels ONLY ONE single attack (2 separate attackers -> 1 Medic blocks 1, 2nd still hits!)
+    g_2a = _make_play_state(army1=defs.ARMY_HEGEMONY, army2=defs.ARMY_BORGO)
+    _put(g_2a, 18, "heg_hq", defs.OWNER_P1)
+    _put(g_2a, 5, "bor_hq", defs.OWNER_P2)
+    _put(g_2a, 9, "bor_super_mutant", defs.OWNER_P2, rot=0)    # 2 HP, takes 2 separate 1-dmg hits in init 3
+    _put(g_2a, 4, "heg_ganger", defs.OWNER_P1, rot=_dir_to(4, 9))    # Attacker 1 (init 3, 1 dmg)
+    _put(g_2a, 7, "heg_ganger", defs.OWNER_P1, rot=_dir_to(7, 9))    # Attacker 2 (init 3, 1 dmg)
+    _put(g_2a, 14, "bor_medic", defs.OWNER_P2, rot=_dir_to(14, 9))   # Single Medic -> blocks ONLY 1 attack!
+    _set_hand(g_2a, defs.OWNER_P1, ["battle"])
+    g_2a.step(token_action(0))
+    assert g_2a.cells[14, defs.COL_TYPE] == defs.T_NONE, "Medic @ 14 must be sacrificed!"
+    assert g_2a.cells[9, defs.COL_TYPE] == TILE_ID["bor_super_mutant"]
+    assert g_2a.cells[9, defs.COL_DMG] == 1, f"1 Medic must cancel ONLY 1 of 2 attacks (expect dmg=1), got {g_2a.cells[9, defs.COL_DMG]}"
+
+    # Same 2 attackers with U <- M1 <- M2 chain -> M2 cancels attack 1, M1 cancels attack 2 -> 0 dmg!
+    g_2ch = _make_play_state(army1=defs.ARMY_HEGEMONY, army2=defs.ARMY_OUTPOST)
+    _put(g_2ch, 0, "heg_hq", defs.OWNER_P1)
+    _put(g_2ch, 5, "out_hq", defs.OWNER_P2)
+    _put(g_2ch, 9, "out_commando", defs.OWNER_P2, rot=0)
+    _put(g_2ch, 4, "heg_ganger", defs.OWNER_P1, rot=_dir_to(4, 9))
+    _put(g_2ch, 7, "heg_ganger", defs.OWNER_P1, rot=_dir_to(7, 9))
+    _put(g_2ch, 14, "out_medic", defs.OWNER_P2, rot=_dir_to(14, 9))
+    _put(g_2ch, 17, "out_medic", defs.OWNER_P2, rot=_dir_to(17, 14))
+    _set_hand(g_2ch, defs.OWNER_P1, ["battle"])
+    g_2ch.step(token_action(0))
+    assert g_2ch.cells[9, defs.COL_TYPE] == TILE_ID["out_commando"] and g_2ch.cells[9, defs.COL_DMG] == 0
+    assert g_2ch.cells[14, defs.COL_TYPE] == defs.T_NONE and g_2ch.cells[17, defs.COL_TYPE] == defs.T_NONE
+
+    # 6. Medic vs Hegemony Universal Soldier (melee + ranged on SAME edge = ONE attack -> 1 Medic blocks ALL 2 dmg!)
+    g_us = _make_play_state(army1=defs.ARMY_HEGEMONY, army2=defs.ARMY_BORGO)
+    _put(g_us, 18, "heg_hq", defs.OWNER_P1)
+    _put(g_us, 5, "bor_hq", defs.OWNER_P2)
+    _put(g_us, 4, "heg_universal_soldier", defs.OWNER_P1, rot=_dir_to(4, 9))  # melee 1 + ranged 1 on SAME edge -> 2 dmg!
+    _put(g_us, 9, "bor_super_mutant", defs.OWNER_P2, rot=0)                   # 2 HP (shield NOT facing 4? Wait rot=0 shields d5,d0,d1 -> d0 faces 4! Use rot=3 so shield faces south!)
+    g_us.cells[9, defs.COL_ROT] = 3
+    _put(g_us, 14, "bor_medic", defs.OWNER_P2, rot=_dir_to(14, 9))
+    _set_hand(g_us, defs.OWNER_P1, ["battle"])
+    g_us.step(token_action(0))
+    assert g_us.cells[14, defs.COL_TYPE] == defs.T_NONE, "Medic must be sacrificed!"
+    assert g_us.cells[9, defs.COL_TYPE] == TILE_ID["bor_super_mutant"]
+    assert g_us.cells[9, defs.COL_DMG] == 0, f"Universal Soldier melee+ranged on same edge = 1 attack (expect dmg=0), got {g_us.cells[9, defs.COL_DMG]}"
+
+    # 7. Quartermaster on multi-initiative unit: skip in phase 2 stays available in phase 1; use in phase 2 locks phase 1!
+    g_qm = _make_play_state(army1=defs.ARMY_OUTPOST, army2=defs.ARMY_HEGEMONY)
+    _put(g_qm, 18, "out_hq", defs.OWNER_P1)
+    _put(g_qm, 0, "heg_hq", defs.OWNER_P2)
+    _put(g_qm, 9, "out_hmg", defs.OWNER_P1, rot=0)             # inits (2, 1), ranged d0 -> 0 (HQ)
+    _put(g_qm, 14, "heg_quartermaster", defs.OWNER_P1, rot=_dir_to(14, 9))  # QM connected to HMG @ 9!
+    _set_hand(g_qm, defs.OWNER_P1, ["battle"])
+
+    # Branch A: Skip QM in phase 2 (ACT_END) -> MUST be asked again in phase 1!
+    g_qm_skip = g_qm.copy()
+    g_qm_skip.step(token_action(0))
+    assert g_qm_skip.stage == defs.STAGE_QM_CHOICE and int(g_qm_skip.state[defs.META_BATTLE_INIT]) == 2
+    g_qm_skip.step(end_action())  # skip QM in phase 2 -> HMG shoots normally in phase 2 (1 dmg to HQ)
+    assert g_qm_skip.stage == defs.STAGE_QM_CHOICE and int(g_qm_skip.state[defs.META_BATTLE_INIT]) == 1, (
+        f"Skipping QM in phase 2 must keep QM available in phase 1! stage={g_qm_skip.stage}, init={g_qm_skip.state[defs.META_BATTLE_INIT]}"
+    )
+    g_qm_skip.step(move_action(9, 0))  # convert ranged->melee in phase 1 (no adjacent enemy at d0 -> 0 dmg in phase 1)
+    assert g_qm_skip.hq_hp(2) == 19, f"Expected 1 dmg in phase 2 and 0 in phase 1 (QM converted), got hp={g_qm_skip.hq_hp(2)}"
+
+    # Branch B: Use QM in phase 2 (ACT_MOVE) -> LOCKED for rest of battle (NOT asked in phase 1)!
+    g_qm_use = g_qm.copy()
+    g_qm_use.step(token_action(0))
+    assert g_qm_use.stage == defs.STAGE_QM_CHOICE and int(g_qm_use.state[defs.META_BATTLE_INIT]) == 2
+    g_qm_use.step(move_action(9, 0))  # convert in phase 2 -> 0 dmg in phase 2; locked in phase 1 -> shoots normally (1 dmg)
+    assert int(g_qm_use.state[defs.META_BATTLE_INIT]) == -1 and g_qm_use.current_player == defs.OWNER_P2, (
+        f"Using QM in phase 2 must lock QM for rest of battle (battle must finish & end turn)! stage={g_qm_use.stage}, init={g_qm_use.state[defs.META_BATTLE_INIT]}"
+    )
+    assert g_qm_use.hq_hp(2) == 19, f"Expected 0 dmg in phase 2 (QM) and 1 in phase 1, got hp={g_qm_use.hq_hp(2)}"
+
+    # 8. CKM (out_hmg, base 2,1) + Scout (+1I -> 3,2) lost in phase 3: MUST fire in 3 and 1 (NOT 2)!
+    g_ckm = _make_play_state(army1=defs.ARMY_OUTPOST, army2=defs.ARMY_HEGEMONY)
+    _put(g_ckm, 18, "out_hq", defs.OWNER_P1)
+    _put(g_ckm, 0, "heg_hq", defs.OWNER_P2)
+    _put(g_ckm, 9, "out_hmg", defs.OWNER_P1, rot=0)            # inits (2,1), ranged d0 -> 0 (HQ)
+    _put(g_ckm, 12, "out_scout", defs.OWNER_P1, rot=_dir_to(12, 9))    # +1I to HMG -> (3, 2)!
+    _put(g_ckm, 7, "heg_ganger", defs.OWNER_P2, rot=_dir_to(7, 12))    # init 3 kills Scout @ 12 in phase 3!
+    _set_hand(g_ckm, defs.OWNER_P1, ["battle"])
+    # Check both resumable battle AND fast_battle!
+    g_ckm_fast = g_ckm.copy()
+    log_buf = np.empty((256, defs.LOG_COLS), dtype=np.int16)
+    g_ckm.step(token_action(0))
+    # Verify exact phases in battle log (HMG @ 9 hits HQ @ 0 at rnd=3 and rnd=1, NEVER rnd=2!)
+    hmg_hit_rnds = [
+        int(row[1]) for row in g_ckm._log[: g_ckm._log_count]
+        if int(row[0]) == defs.EV_HIT_RANGED and int(row[2]) == 9 and int(row[4]) == 0
+    ]
+    assert hmg_hit_rnds == [3, 1], f"CKM+Scout lost in phase 3 MUST fire in [3, 1], got {hmg_hit_rnds}!"
+    assert g_ckm.hq_hp(2) == 18
+    # fast_battle check
+    _, lp_fast = battle.fast_battle(g_ckm_fast.cells, np.empty(defs.N_CELLS, dtype=np.int8), log_buf, 0)
+    fast_rnds = [
+        int(log_buf[i, 1]) for i in range(lp_fast)
+        if int(log_buf[i, 0]) == defs.EV_HIT_RANGED and int(log_buf[i, 2]) == 9 and int(log_buf[i, 4]) == 0
+    ]
+    assert fast_rnds == [3, 1], f"fast_battle CKM+Scout lost in phase 3 MUST fire in [3, 1], got {fast_rnds}!"
+
+    # 9. Unit + Mother + Scout lost mid-battle: extra attack NEVER duplicates or returns! + C6 bit 7 check!
+    # 9a: Unit (init 2) + Scout (+1I -> 3) + Mother (extra -> 2); Scout dies in phase 2 AFTER extra fired in phase 2!
+    #     Unit drops to (init 2, extra 1), MUST NOT fire again in phase 1!
+    g_mo2 = _make_play_state(army1=defs.ARMY_MOLOCH, army2=defs.ARMY_BORGO)
+    _put(g_mo2, 18, "mol_hq", defs.OWNER_P1)
+    _put(g_mo2, 0, "bor_hq", defs.OWNER_P2)
+    _put(g_mo2, 9, "mol_guard", defs.OWNER_P1, rot=0)          # init 2, ranged d0 -> 0 (HQ)
+    _put(g_mo2, 14, "mol_mother", defs.OWNER_P1, rot=_dir_to(14, 9))   # extra_act=1
+    _put(g_mo2, 12, "mol_scout", defs.OWNER_P1, rot=_dir_to(12, 9))    # +1I -> Guard acts at 3 (SLOT0) & 2 (EXTRA)!
+    _put(g_mo2, 7, "bor_mutant", defs.OWNER_P2, rot=_dir_to(7, 12))    # init 2 kills Scout @ 12 at end of phase 2!
+    _set_hand(g_mo2, defs.OWNER_P1, ["battle"])
+    g_mo2.step(token_action(0))
+    guard_rnds = [
+        int(row[1]) for row in g_mo2._log[: g_mo2._log_count]
+        if int(row[0]) == defs.EV_HIT_RANGED and int(row[2]) == 9 and int(row[4]) == 0
+    ]
+    assert guard_rnds == [3, 2], f"Mother extra attack MUST NOT duplicate/return in phase 1! got {guard_rnds}"
+    assert g_mo2.hq_hp(2) == 18
+
+    # 9b: C6 rotation preserves bit 7 (CFLAG_ACT_EXTRA = 0x80) cleanly!
+    s_b7 = g_mo2.state.copy()
+    s_b7[defs.BOARD_OFF + 9 * defs.CELL_BYTES + defs.COL_FLAGS] = np.int8(-128)  # 0x80 = CFLAG_ACT_EXTRA
+    s_b7_rot = np.empty_like(s_b7)
+    encode_full.rotate_state_c6(s_b7, 2, s_b7_rot)
+    rot_c9 = int(board.ROT_CELL[2, 9])
+    assert (int(s_b7_rot[defs.BOARD_OFF + rot_c9 * defs.CELL_BYTES + defs.COL_FLAGS]) & 0xFF) == defs.CFLAG_ACT_EXTRA
+
+    # 10. Arena Pentanomial & Outsmart Ratio verification
+    mr = MatchResult(
+        bot_a="A", bot_b="B", games=128, wins_a=74, draws=5, wins_b=49,
+        avg_hp_a=13.6, avg_hp_b=12.3, avg_turns=30.0, ms_per_move_a=1.0, ms_per_move_b=1.0,
+        penta_ww=17, penta_wd=2, penta_tie=39, penta_dl=1, penta_ll=5,
+    )
+    assert mr.n_pairs == 64 and mr.decisive_pairs == 25
+    assert abs(mr.outsmart_ratio - 19.0 / 25.0) < 1e-9
+    assert abs(mr.penta_z - 2.75) < 0.05, f"Unexpected penta_z={mr.penta_z}"
+    assert "OSR:" in mr.summary() and "Penta=" in mr.summary()
+    r_live = play_match_batched(HeuristicBot(), RandomBot(), n_games=12, seed=777, validate=True)
+    assert r_live.n_pairs == 6 and sum(r_live.pentanomial) == 6
+    print("[PASS] 13. All 6 NH 3.0 fixes (Push HQ, Transport Mod, Medic Mod/Chain/SingleAtk/UnivSoldier, QM multi-init, 3-bit slot mask CKM/Mother + C6 bit7) & Pentanomial/OSR")
+
+
 if __name__ == "__main__":
     test_1_armies_and_decks()
     test_2_nets_chains_and_mutual()
@@ -864,4 +1080,5 @@ if __name__ == "__main__":
     test_10_official_nh30_rules()
     test_11_moloch_bomb_clown_gauss_mother()
     test_12_outpost_hq_saboteur_recon_scoper()
+    test_13_six_nh30_rule_fixes_and_pentanomial()
     print("\nALL ENGINE V5 (ALL 4 BASE NEUROSHIMA HEX 3.0 ARMIES) TESTS PASSED!")

@@ -1,0 +1,29 @@
+{
+  "name": "large_v3_it170_anchor",
+  "source": "runs/az_v5_large_v3_300it/best.pt",
+  "iteration": 170,
+  "benchmarks_128g_24s": {
+    "vs_large_v2_anchor": "73.44% (93/2/33, +177 Elo)",
+    "vs_old_s3": "75.39% (95/3/30)",
+    "vs_fastnew_s3_64g": "75.78% (48/1/15, OSR 83.3%)",
+    "vs_best120_it100": "62.11% (75/9/44, +86 Elo)",
+    "scaling_128s_vs_32s": "59.77% (OSR 76.0%, Z=+2.75)"
+  },
+  "engine_meta": {
+    "schema_version": 1,
+    "layout_version": 5,
+    "state_len": 206,
+    "tile_feat_dim": 82,
+    "global_feat_dim": 47,
+    "policy_size": 482,
+    "n_deck_types": 60,
+    "n_armies": 4,
+    "armies": [
+      "Hegemony",
+      "Borgo",
+      "Moloch",
+      "Outpost"
+    ],
+    "tiles_sha256": "466c4ac1c03b6239"
+  }
+}

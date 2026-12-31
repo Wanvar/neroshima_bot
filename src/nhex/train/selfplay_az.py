@@ -894,6 +894,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--lr", type=float, default=2.5e-4)
     p.add_argument("--min-lr", type=float, default=6e-5)
+    p.add_argument(
+        "--override-lr",
+        action="store_true",
+        help="On --resume, override optimizer LR and rebuild cosine schedule using --lr, --min-lr, and --lr-schedule-iters",
+    )
     p.add_argument("--weight-decay", type=float, default=1e-4)
     p.add_argument("--value-weight", type=float, default=0.75, help="WDL value loss weight (reduces value overfit)")
     p.add_argument("--wdl-label-smoothing", type=float, default=0.05, help="WDL label smoothing (prevents overconfident |v|>0.9)")
@@ -1063,9 +1068,23 @@ def main() -> None:
 
         if resume_ckpt is not None:
             optimizer.load_state_dict(resume_ckpt["optimizer_state_dict"])
-            scheduler.load_state_dict(resume_ckpt["scheduler_state_dict"])
-            if args.iterations > scheduler.T_max:
-                scheduler.T_max = int(args.iterations)
+            if args.override_lr:
+                for pg in optimizer.param_groups:
+                    pg["lr"] = args.lr
+                    pg["initial_lr"] = args.lr
+                target_end = args.lr_schedule_iters if args.lr_schedule_iters > 0 else args.iterations
+                rem_horizon = max(1, int(target_end) - int(resume_ckpt["iteration"]))
+                scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                    optimizer, T_max=rem_horizon, eta_min=args.min_lr
+                )
+                log(
+                    f"[resume] Overrode LR schedule: lr={args.lr:.1e} -> min_lr={args.min_lr:.1e} "
+                    f"over {rem_horizon} remaining iters (until iter {int(resume_ckpt['iteration']) + rem_horizon})"
+                )
+            else:
+                scheduler.load_state_dict(resume_ckpt["scheduler_state_dict"])
+                if args.iterations > scheduler.T_max:
+                    scheduler.T_max = int(args.iterations)
             if scaler is not None and resume_ckpt.get("scaler_state_dict") is not None:
                 scaler.load_state_dict(resume_ckpt["scaler_state_dict"])
             if "train_rng_state" in resume_ckpt:

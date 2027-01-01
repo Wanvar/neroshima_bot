@@ -918,6 +918,16 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--eval-sims", type=int, default=24)
     p.add_argument("--promote-threshold", type=float, default=0.54)
     p.add_argument(
+        "--no-eval-best",
+        action="store_true",
+        help="Skip vsBest evaluation & best_model GPU slot; evaluate only against static targets (Anchor/S2 & S3)",
+    )
+    p.add_argument(
+        "--reset-eval-records",
+        action="store_true",
+        help="On --resume, reset saved best_s3_score & best_overall_score to 0.0 (useful after changing Anchor/S3)",
+    )
+    p.add_argument(
         "--anchor-checkpoint",
         type=str,
         default="",
@@ -1007,7 +1017,9 @@ def main() -> None:
 
         # Continuous EMA actor generates self-play games (avoids 30-game gating stalls!)
         actor_model = HexHybridNet(**model_config).to(device)
-        best_model: HexHybridNet | None = None if args.async_eval else HexHybridNet(**model_config).to(device)
+        best_model: HexHybridNet | None = (
+            None if (args.async_eval or args.no_eval_best) else HexHybridNet(**model_config).to(device)
+        )
         anchor_model_sync: HexHybridNet | None = None
         if resume_ckpt is not None:
             actor_model.load_state_dict(resume_ckpt["actor_state_dict"], strict=True)
@@ -1187,8 +1199,12 @@ def main() -> None:
                 best_ckpt_path,
             )
 
-        initial_best_s3 = float(resume_ckpt.get("best_s3_score", 0.0)) if resume_ckpt is not None else 0.0
-        initial_best_overall = float(resume_ckpt.get("best_overall_score", 0.0)) if resume_ckpt is not None else 0.0
+        if resume_ckpt is not None and not args.reset_eval_records:
+            initial_best_s3 = float(resume_ckpt.get("best_s3_score", 0.0))
+            initial_best_overall = float(resume_ckpt.get("best_overall_score", 0.0))
+        else:
+            initial_best_s3 = 0.0
+            initial_best_overall = 0.0
         if args.async_eval:
             async_eval = AsyncEvaluatorClient(
                 run_dir=run_dir,
@@ -1223,9 +1239,10 @@ def main() -> None:
             f"gumbel={args.gumbel_scale}/{args.gumbel_late_scale}/{args.gumbel_final_scale}, shards={use_shards}"
         )
         mid_label = "Anchor" if args.anchor_checkpoint else "S2"
+        eval_best_tag = "off" if args.no_eval_best else f"promote>={args.promote_threshold*100:.0f}%"
         log(
             f"Eval: every={args.eval_every}it, games={args.eval_games}g@{args.eval_sims}s, "
-            f"promote>={args.promote_threshold*100:.0f}%, async={args.async_eval} "
+            f"vsBest={eval_best_tag}, async={args.async_eval} "
             f"(thr={args.eval_threads}, lifo={args.eval_queue_size}, low_prio={args.eval_low_priority}), "
             f"mid={mid_label}" + (f" ({args.anchor_checkpoint})" if args.anchor_checkpoint else "")
         )
@@ -1239,10 +1256,10 @@ def main() -> None:
                 best_overall_score = 0.0
             else:
                 # Iter 0 baseline Arena measurement on fixed seeds (sync mode)
-                assert best_model is not None
+                base_model_eval = best_model if best_model is not None else actor_model
                 base_bot = EndgameSolverWrapper(
                     GumbelMCTSBot(
-                        best_model,
+                        base_model_eval,
                         device=device,
                         num_simulations=args.eval_sims,
                         max_considered_actions=min(12, args.max_considered),
@@ -1276,7 +1293,7 @@ def main() -> None:
                 best_overall_score = b_ov
                 torch.save(
                     {
-                        "model_state_dict": best_model.state_dict(),
+                        "model_state_dict": base_model_eval.state_dict(),
                         "model_config": model_config,
                         "engine_meta": engine_metadata(),
                         "iteration": 0,
@@ -1481,7 +1498,6 @@ def main() -> None:
                     async_eval.submit(it, cand_snap, is_baseline=False, delete_after=True)
                     eval_queued_tag = f" | [async_eval queued q={async_eval.queue.qsize()}]"
                 else:
-                    assert best_model is not None
                     cand_bot = EndgameSolverWrapper(
                         GumbelMCTSBot(
                             actor_model,
@@ -1491,16 +1507,6 @@ def main() -> None:
                             name=f"AZ-ema{it}",
                         ),
                         name=f"AZ-ema{it}+S",
-                    )
-                    best_bot = EndgameSolverWrapper(
-                        GumbelMCTSBot(
-                            best_model,
-                            device=device,
-                            num_simulations=args.eval_sims,
-                            max_considered_actions=min(12, args.max_considered),
-                            name="AZ-best",
-                        ),
-                        name="AZ-best+S",
                     )
                     mid_opp = (
                         EndgameSolverWrapper(
@@ -1518,16 +1524,29 @@ def main() -> None:
                     )
                     r_s2 = play_match_batched(cand_bot, mid_opp, n_games=args.eval_games, seed=9500)
                     r_s3 = play_match_batched(cand_bot, SearchBot(depth=3, beam_width=8), n_games=args.eval_games, seed=9700)
-                    r_b = play_match_batched(cand_bot, best_bot, n_games=args.eval_games, seed=9900 + it * 31)
                     ov_score = 0.5 * (r_s2.score_a + r_s3.score_a)
                     vs_heur = ov_score * 100.0  # stored in overall slot for sync CSV compatibility
                     vs_s2 = r_s2.score_a * 100.0
                     vs_s3 = r_s3.score_a * 100.0
-                    vs_best = r_b.score_a * 100.0
                     osr_s2 = r_s2.outsmart_ratio * 100.0
                     osr_s3 = r_s3.outsmart_ratio * 100.0
-                    osr_best = r_b.outsmart_ratio * 100.0
-                    z_best = r_b.penta_z
+
+                    if not args.no_eval_best:
+                        assert best_model is not None
+                        best_bot = EndgameSolverWrapper(
+                            GumbelMCTSBot(
+                                best_model,
+                                device=device,
+                                num_simulations=args.eval_sims,
+                                max_considered_actions=min(12, args.max_considered),
+                                name="AZ-best",
+                            ),
+                            name="AZ-best+S",
+                        )
+                        r_b = play_match_batched(cand_bot, best_bot, n_games=args.eval_games, seed=9900 + it * 31)
+                        vs_best = r_b.score_a * 100.0
+                        osr_best = r_b.outsmart_ratio * 100.0
+                        z_best = r_b.penta_z
 
                     if r_s3.score_a > best_s3_score:
                         best_s3_score = r_s3.score_a
@@ -1559,7 +1578,7 @@ def main() -> None:
                         )
                         champion = True
 
-                    if r_b.score_a >= args.promote_threshold:
+                    if (not args.no_eval_best) and best_model is not None and (vs_best / 100.0) >= args.promote_threshold:
                         best_model.load_state_dict(actor_model.state_dict())
                         best_model.eval()
                         torch.save(
@@ -1578,10 +1597,15 @@ def main() -> None:
                         promoted = True
 
             promo_tag = (" *PROMOTED*" if promoted else "") + (" *CHAMP*" if champion else "")
+            vs_best_str = (
+                f" vsBest={vs_best:4.1f}%(OSR {osr_best:3.0f}%,Z={z_best:+.1f})"
+                if not np.isnan(vs_best)
+                else ""
+            )
             eval_str = (
                 f" | vs{mid_label}={vs_s2:4.1f}%(OSR {osr_s2:3.0f}%) "
-                f"vsS3={vs_s3:4.1f}%(OSR {osr_s3:3.0f}%) overall={vs_heur:4.1f}% "
-                f"vsBest={vs_best:4.1f}%(OSR {osr_best:3.0f}%,Z={z_best:+.1f}){promo_tag}"
+                f"vsS3={vs_s3:4.1f}%(OSR {osr_s3:3.0f}%) overall={vs_heur:4.1f}%"
+                f"{vs_best_str}{promo_tag}"
                 if not np.isnan(vs_s2)
                 else eval_queued_tag
             )

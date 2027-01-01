@@ -145,6 +145,7 @@ class NeuroshimaGUI(tk.Tk):
         # Manual / Sandbox mode state
         self.var_sandbox_mode = tk.BooleanVar(value=False)
         self.var_sandbox_ask_human_draw = tk.BooleanVar(value=False)
+        self.var_first_player = tk.IntVar(value=0)  # 0=Losowo, 1=P1, 2=P2
         self.sandbox_mode: bool = False
         self.var_sb_tool = tk.StringVar(value="play")  # play | add | remove | edit_hp
         self.var_sb_owner = tk.IntVar(value=defs.OWNER_P1)
@@ -354,7 +355,24 @@ class NeuroshimaGUI(tk.Tk):
             bg=hex_draw.BG_CARD, fg=hex_draw.TEXT_MUTED, selectcolor="#121722",
             activebackground=hex_draw.BG_CARD, activeforeground="#FFFFFF",
             font=("Segoe UI", 8), anchor="w",
-        ).pack(fill=tk.X, padx=18, pady=(0, 5))
+        ).pack(fill=tk.X, padx=18, pady=(0, 3))
+
+        fp_row = tk.Frame(sb_lobby, bg=hex_draw.BG_CARD)
+        fp_row.pack(fill=tk.X, padx=10, pady=(0, 6))
+        tk.Label(
+            fp_row, text="Kto zaczyna:", bg=hex_draw.BG_CARD, fg=hex_draw.TEXT_MUTED, font=("Segoe UI", 8),
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        for txt, val, fg_col in (
+            ("Losowo", 0, hex_draw.TEXT_PRIMARY),
+            ("Gracz 1 (P1)", defs.OWNER_P1, hex_draw.OWNER_RING[1]),
+            ("Gracz 2 (P2)", defs.OWNER_P2, hex_draw.OWNER_RING[2]),
+        ):
+            tk.Radiobutton(
+                fp_row, text=txt, variable=self.var_first_player, value=val, indicatoron=False,
+                bg="#232B3B", fg=fg_col, selectcolor="#3D4C6B",
+                activebackground="#323E57", activeforeground="#FFFFFF",
+                relief=tk.FLAT, font=("Segoe UI", 8, "bold"), padx=7, pady=2,
+            ).pack(side=tk.LEFT, padx=2)
 
         # Big Start button
         tk.Button(
@@ -863,6 +881,10 @@ class NeuroshimaGUI(tk.Tk):
         self.controller_labels = {defs.OWNER_P1: c1_name, defs.OWNER_P2: c2_name}
         self.rng = np.random.default_rng(seed + 1337)
         self.game = Game(seed=seed, army_p1=a1, army_p2=a2)
+        first_p = int(self.var_first_player.get())
+        if first_p in (defs.OWNER_P1, defs.OWNER_P2):
+            self.game.state[defs.META_PLAYER] = first_p
+            self.game.state[defs.META_RETURN_PLAYER] = first_p
         self.selected_hand_idx = None
         self.preview_rot = 0
         self.hover_cell = None

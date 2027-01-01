@@ -95,26 +95,42 @@ class MatchResult:
 
     @property
     def outsmart_ratio(self) -> float:
-        """Fraction of decisive seat-swapped pairs (2:0 or 1.5:0.5 vs 0.5:1.5 or 0:2) won by bot A."""
+        """Raw fraction of decisive seat-swapped pairs (2:0 or 1.5:0.5 vs 0.5:1.5 or 0:2) won by bot A."""
         dec = self.decisive_pairs
         return (self.penta_ww + self.penta_wd) / dec if dec > 0 else 0.5
+
+    def osr_smooth(self, k: float = 2.0) -> float:
+        """Laplace-smoothed Outsmart Ratio `(pair_wins + k) / (decisive_pairs + 2k)` (default k=2)."""
+        return (self.penta_ww + self.penta_wd + k) / (self.decisive_pairs + 2.0 * k)
+
+    @property
+    def osr_k2(self) -> float:
+        """Primary ranking metric: Laplace-smoothed Outsmart Ratio with prior k=2."""
+        return self.osr_smooth(2.0)
 
     @property
     def pentanomial(self) -> tuple[int, int, int, int, int]:
         return (self.penta_ww, self.penta_wd, self.penta_tie, self.penta_dl, self.penta_ll)
 
     @property
-    def penta_z(self) -> float:
-        """Pentanomial Z-score testing H0: E[pair_score] = 0.5 over normalized pair scores in {0, 0.25, 0.5, 0.75, 1}."""
+    def penta_mean(self) -> float:
         n = self.n_pairs
-        if n <= 1:
-            return 0.0
-        mean = (
+        if n <= 0:
+            return self.score_a
+        return (
             1.0 * self.penta_ww
             + 0.75 * self.penta_wd
             + 0.5 * self.penta_tie
             + 0.25 * self.penta_dl
         ) / n
+
+    @property
+    def penta_se(self) -> float:
+        """Bessel-corrected Pentanomial standard error of the mean pair score in [0, 1]."""
+        n = self.n_pairs
+        if n <= 1:
+            return 0.0
+        mean = self.penta_mean
         ss = (
             self.penta_ww * (1.0 - mean) ** 2
             + self.penta_wd * (0.75 - mean) ** 2
@@ -126,20 +142,43 @@ class MatchResult:
         if var <= 0.0:
             if abs(mean - 0.5) <= 1e-12:
                 return 0.0
-            # Zero sample variance on a 100% sweep (e.g. [5,0,0,0,0]): use H0 binomial SE
-            se = math.sqrt(0.25 / n)
-        else:
-            se = math.sqrt(var / n)
-        return (mean - 0.5) / se if se > 1e-12 else 0.0
+            # Zero sample variance on a 100% sweep (e.g. [5,0,0,0,0]): conservative H0 binomial SE
+            return math.sqrt(0.25 / n)
+        return math.sqrt(var / n)
+
+    @property
+    def penta_z(self) -> float:
+        """Pentanomial Z-score testing H0: E[pair_score] = 0.5 over normalized pair scores in {0, 0.25, 0.5, 0.75, 1}."""
+        se = self.penta_se
+        return (self.penta_mean - 0.5) / se if se > 1e-12 else 0.0
+
+    @property
+    def los(self) -> float:
+        """Likelihood of Superiority Phi(Z) in [0, 1] from Pentanomial Z-score."""
+        return 0.5 * (1.0 + math.erf(self.penta_z / math.sqrt(2.0)))
+
+    def safe_elo(self, z: float = 1.645) -> float:
+        """
+        One-sided lower confidence bound on Elo from Pentanomial WR & SE (default z=1.645 ~= 95% CI).
+        Reads as: 'bot A is at least this many Elo stronger than bot B (95% confidence)'.
+        """
+        wr = self.penta_mean
+        se = self.penta_se
+        low = min(0.999, max(0.001, wr - z * se))
+        return 400.0 * math.log10(low / (1.0 - low))
+
+    @property
+    def safe_elo_95(self) -> float:
+        return self.safe_elo(1.645)
 
     def summary(self) -> str:
         penta_str = ""
         if self.n_pairs > 0:
             pw = self.penta_ww + self.penta_wd
             penta_str = (
-                f"OSR: {self.outsmart_ratio * 100:5.1f}% ({pw}/{self.decisive_pairs}) "
-                f"Penta=[{self.penta_ww},{self.penta_wd},{self.penta_tie},{self.penta_dl},{self.penta_ll}] "
-                f"Z={self.penta_z:+4.2f} | "
+                f"OSR_k2: {self.osr_k2 * 100:5.1f}% (raw {self.outsmart_ratio * 100:5.1f}%, {pw}/{self.decisive_pairs}) | "
+                f"safeElo: {self.safe_elo_95:+6.1f} (LOS {self.los * 100:5.1f}%) "
+                f"Penta=[{self.penta_ww},{self.penta_wd},{self.penta_tie},{self.penta_dl},{self.penta_ll}] | "
             )
         return (
             f"{self.bot_a:20s} vs {self.bot_b:20s} | "

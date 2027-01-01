@@ -1052,19 +1052,22 @@ def test_13_six_nh30_rule_fixes_and_pentanomial():
     rot_c9 = int(board.ROT_CELL[2, 9])
     assert (int(s_b7_rot[defs.BOARD_OFF + rot_c9 * defs.CELL_BYTES + defs.COL_FLAGS]) & 0xFF) == defs.CFLAG_ACT_EXTRA
 
-    # 10. Arena Pentanomial & Outsmart Ratio verification
+    # 10. Arena Pentanomial, OSR_k2, safe_elo & LOS verification
     mr = MatchResult(
-        bot_a="A", bot_b="B", games=128, wins_a=74, draws=5, wins_b=49,
-        avg_hp_a=13.6, avg_hp_b=12.3, avg_turns=30.0, ms_per_move_a=1.0, ms_per_move_b=1.0,
-        penta_ww=17, penta_wd=2, penta_tie=39, penta_dl=1, penta_ll=5,
+        bot_a="A", bot_b="B", games=512, wins_a=286, draws=14, wins_b=212,
+        avg_hp_a=13.4, avg_hp_b=12.5, avg_turns=29.0, ms_per_move_a=1.0, ms_per_move_b=1.0,
+        penta_ww=65, penta_wd=9, penta_tie=147, penta_dl=5, penta_ll=30,
     )
-    assert mr.n_pairs == 64 and mr.decisive_pairs == 25
-    assert abs(mr.outsmart_ratio - 19.0 / 25.0) < 1e-9
-    assert abs(mr.penta_z - 2.75) < 0.05, f"Unexpected penta_z={mr.penta_z}"
-    assert "OSR:" in mr.summary() and "Penta=" in mr.summary()
+    assert mr.n_pairs == 256 and mr.decisive_pairs == 109
+    assert abs(mr.outsmart_ratio - 74.0 / 109.0) < 1e-9
+    assert abs(mr.osr_k2 - 76.0 / 113.0) < 1e-9
+    assert abs(mr.penta_z - 3.83) < 0.05, f"Unexpected penta_z={mr.penta_z}"
+    assert mr.los > 0.999, f"Unexpected los={mr.los}"
+    assert 27.5 < mr.safe_elo_95 < 29.5, f"Unexpected safe_elo_95={mr.safe_elo_95}"
+    assert "OSR_k2:" in mr.summary() and "safeElo:" in mr.summary() and "Penta=" in mr.summary()
     r_live = play_match_batched(HeuristicBot(), RandomBot(), n_games=12, seed=777, validate=True)
     assert r_live.n_pairs == 6 and sum(r_live.pentanomial) == 6
-    print("[PASS] 13. All 6 NH 3.0 fixes (Push HQ, Transport Mod, Medic Mod/Chain/SingleAtk/UnivSoldier, QM multi-init, 3-bit slot mask CKM/Mother + C6 bit7) & Pentanomial/OSR")
+    print("[PASS] 13. All 6 NH 3.0 fixes (Push HQ, Transport Mod, Medic Mod/Chain/SingleAtk/UnivSoldier, QM multi-init, 3-bit slot mask CKM/Mother + C6 bit7) & OSR_k2/safeElo")
 
 
 if __name__ == "__main__":

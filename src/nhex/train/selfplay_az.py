@@ -1283,13 +1283,14 @@ def main() -> None:
                 )
                 b_mid = play_match_batched(base_bot, mid_opp, n_games=args.eval_games, seed=9500)
                 b_s3 = play_match_batched(base_bot, SearchBot(depth=3, beam_width=8), n_games=args.eval_games, seed=9700)
-                b_ov = 0.5 * (b_mid.score_a + b_s3.score_a)
+                b_ov = 0.5 * (b_mid.osr_k2 + b_s3.osr_k2)
                 log(
                     f"[Iter 00/{args.iterations:02d}] Baseline Arena ({args.eval_games}g) -> "
-                    f"vs{mid_label}={b_mid.score_a*100:5.1f}%(OSR {b_mid.outsmart_ratio*100:4.0f}%) | "
-                    f"vsS3={b_s3.score_a*100:5.1f}%(OSR {b_s3.outsmart_ratio*100:4.0f}%) | overall={b_ov*100:5.1f}%"
+                    f"vs{mid_label}={b_mid.score_a*100:5.1f}%(k2={b_mid.osr_k2*100:4.1f}%,sElo={b_mid.safe_elo_95:+5.0f}) | "
+                    f"vsS3={b_s3.score_a*100:5.1f}%(k2={b_s3.osr_k2*100:4.1f}%,sElo={b_s3.safe_elo_95:+5.0f}) | "
+                    f"overall_k2={b_ov*100:5.1f}%"
                 )
-                best_s3_score = b_s3.score_a
+                best_s3_score = b_s3.osr_k2
                 best_overall_score = b_ov
                 torch.save(
                     {
@@ -1298,9 +1299,14 @@ def main() -> None:
                         "engine_meta": engine_metadata(),
                         "iteration": 0,
                         "vs_mid": b_mid.score_a * 100.0,
+                        "osr_k2_mid": b_mid.osr_k2 * 100.0,
+                        "safe_elo_mid": b_mid.safe_elo_95,
                         "mid_label": mid_label,
                         "vs_s3": b_s3.score_a * 100.0,
-                        "overall": b_ov * 100.0,
+                        "osr_k2_s3": b_s3.osr_k2 * 100.0,
+                        "safe_elo_s3": b_s3.safe_elo_95,
+                        "overall_k2": b_ov * 100.0,
+                        "overall": 0.5 * (b_mid.score_a + b_s3.score_a) * 100.0,
                     },
                     run_dir / "champion_overall.pt",
                 )
@@ -1478,6 +1484,7 @@ def main() -> None:
 
             vs_heur = vs_s2 = vs_s3 = vs_best = float("nan")
             osr_s2 = osr_s3 = osr_best = z_best = float("nan")
+            selo_s2 = selo_s3 = selo_best = float("nan")
             promoted = False
             champion = False
             eval_queued_tag = ""
@@ -1524,12 +1531,14 @@ def main() -> None:
                     )
                     r_s2 = play_match_batched(cand_bot, mid_opp, n_games=args.eval_games, seed=9500)
                     r_s3 = play_match_batched(cand_bot, SearchBot(depth=3, beam_width=8), n_games=args.eval_games, seed=9700)
-                    ov_score = 0.5 * (r_s2.score_a + r_s3.score_a)
-                    vs_heur = ov_score * 100.0  # stored in overall slot for sync CSV compatibility
+                    ov_score = 0.5 * (r_s2.osr_k2 + r_s3.osr_k2)
+                    vs_heur = ov_score * 100.0  # overall_k2 stored in overall slot for CSV compatibility
                     vs_s2 = r_s2.score_a * 100.0
                     vs_s3 = r_s3.score_a * 100.0
-                    osr_s2 = r_s2.outsmart_ratio * 100.0
-                    osr_s3 = r_s3.outsmart_ratio * 100.0
+                    osr_s2 = r_s2.osr_k2 * 100.0
+                    osr_s3 = r_s3.osr_k2 * 100.0
+                    selo_s2 = r_s2.safe_elo_95
+                    selo_s3 = r_s3.safe_elo_95
 
                     if not args.no_eval_best:
                         assert best_model is not None
@@ -1545,11 +1554,12 @@ def main() -> None:
                         )
                         r_b = play_match_batched(cand_bot, best_bot, n_games=args.eval_games, seed=9900 + it * 31)
                         vs_best = r_b.score_a * 100.0
-                        osr_best = r_b.outsmart_ratio * 100.0
+                        osr_best = r_b.osr_k2 * 100.0
+                        selo_best = r_b.safe_elo_95
                         z_best = r_b.penta_z
 
-                    if r_s3.score_a > best_s3_score:
-                        best_s3_score = r_s3.score_a
+                    if r_s3.osr_k2 > best_s3_score:
+                        best_s3_score = r_s3.osr_k2
                         torch.save(
                             {
                                 "model_state_dict": actor_model.state_dict(),
@@ -1557,6 +1567,8 @@ def main() -> None:
                                 "engine_meta": engine_metadata(),
                                 "iteration": it,
                                 "vs_s3": vs_s3,
+                                "osr_k2_s3": osr_s3,
+                                "safe_elo_s3": selo_s3,
                             },
                             run_dir / "best_vs_s3.pt",
                         )
@@ -1570,9 +1582,14 @@ def main() -> None:
                                 "engine_meta": engine_metadata(),
                                 "iteration": it,
                                 "vs_mid": vs_s2,
+                                "osr_k2_mid": osr_s2,
+                                "safe_elo_mid": selo_s2,
                                 "mid_label": mid_label,
                                 "vs_s3": vs_s3,
-                                "overall": vs_heur,
+                                "osr_k2_s3": osr_s3,
+                                "safe_elo_s3": selo_s3,
+                                "overall_k2": vs_heur,
+                                "overall": 0.5 * (vs_s2 + vs_s3),
                             },
                             run_dir / "champion_overall.pt",
                         )
@@ -1588,9 +1605,14 @@ def main() -> None:
                                 "engine_meta": engine_metadata(),
                                 "iteration": it,
                                 "vs_mid": vs_s2,
+                                "osr_k2_mid": osr_s2,
+                                "safe_elo_mid": selo_s2,
                                 "mid_label": mid_label,
                                 "vs_s3": vs_s3,
-                                "overall": vs_heur,
+                                "osr_k2_s3": osr_s3,
+                                "safe_elo_s3": selo_s3,
+                                "overall_k2": vs_heur,
+                                "overall": 0.5 * (vs_s2 + vs_s3),
                             },
                             best_ckpt_path,
                         )
@@ -1598,13 +1620,13 @@ def main() -> None:
 
             promo_tag = (" *PROMOTED*" if promoted else "") + (" *CHAMP*" if champion else "")
             vs_best_str = (
-                f" vsBest={vs_best:4.1f}%(OSR {osr_best:3.0f}%,Z={z_best:+.1f})"
+                f" vsBest={vs_best:4.1f}%(k2={osr_best:4.1f}%,sElo={selo_best:+4.0f})"
                 if not np.isnan(vs_best)
                 else ""
             )
             eval_str = (
-                f" | vs{mid_label}={vs_s2:4.1f}%(OSR {osr_s2:3.0f}%) "
-                f"vsS3={vs_s3:4.1f}%(OSR {osr_s3:3.0f}%) overall={vs_heur:4.1f}%"
+                f" | vs{mid_label}={vs_s2:4.1f}%(k2={osr_s2:4.1f}%,sElo={selo_s2:+4.0f}) "
+                f"vsS3={vs_s3:4.1f}%(k2={osr_s3:4.1f}%,sElo={selo_s3:+4.0f}) overall_k2={vs_heur:4.1f}%"
                 f"{vs_best_str}{promo_tag}"
                 if not np.isnan(vs_s2)
                 else eval_queued_tag

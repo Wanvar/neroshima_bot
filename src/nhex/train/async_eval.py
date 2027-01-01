@@ -313,17 +313,27 @@ class AsyncEvaluatorClient:
             self.best_s3_score = max(self.best_s3_score, best_s3)
             self.best_overall_score = max(self.best_overall_score, best_ov)
 
-        osr_mid = res.get("osr_mid")
-        osr_s3 = res.get("osr_s3")
-        osr_b = res.get("osr_best")
-        z_b = res.get("z_best")
-        mid_osr_s = f"(OSR {float(osr_mid):3.0f}%)" if osr_mid is not None else ""
-        s3_osr_s = f"(OSR {float(osr_s3):3.0f}%)" if osr_s3 is not None else ""
+        osr_mid = res.get("osr_k2_mid", res.get("osr_mid"))
+        osr_s3 = res.get("osr_k2_s3", res.get("osr_s3"))
+        osr_b = res.get("osr_k2_best", res.get("osr_best"))
+        selo_mid = res.get("safe_elo_mid")
+        selo_s3 = res.get("safe_elo_s3")
+        selo_b = res.get("safe_elo_best")
+        mid_osr_s = (
+            f"(k2={float(osr_mid):4.1f}%,sElo={float(selo_mid):+4.0f})"
+            if (osr_mid is not None and selo_mid is not None)
+            else (f"(k2={float(osr_mid):4.1f}%)" if osr_mid is not None else "")
+        )
+        s3_osr_s = (
+            f"(k2={float(osr_s3):4.1f}%,sElo={float(selo_s3):+4.0f})"
+            if (osr_s3 is not None and selo_s3 is not None)
+            else (f"(k2={float(osr_s3):4.1f}%)" if osr_s3 is not None else "")
+        )
 
         if res.get("is_baseline"):
             self.log_fn(
                 f"  [AsyncEval it=00 BASELINE ({n_g}g, {sec:.1f}s)] "
-                f"vs{mid_lbl}={vs_mid:5.1f}%{mid_osr_s} | vsS3={vs_s3:5.1f}%{s3_osr_s} | overall={overall:5.1f}%"
+                f"vs{mid_lbl}={vs_mid:5.1f}%{mid_osr_s} | vsS3={vs_s3:5.1f}%{s3_osr_s} | overall_k2={overall:5.1f}%"
             )
         else:
             tags = ""
@@ -332,14 +342,14 @@ class AsyncEvaluatorClient:
             if champion:
                 tags += " *CHAMP*"
             b_osr_s = (
-                f"(OSR {float(osr_b):3.0f}%,Z={float(z_b):+.1f})"
-                if (osr_b is not None and z_b is not None)
+                f"(k2={float(osr_b):4.1f}%,sElo={float(selo_b):+4.0f})"
+                if (osr_b is not None and selo_b is not None)
                 else ""
             )
             vs_b_str = f" vsBest={float(vs_b):5.1f}%{b_osr_s}" if vs_b is not None else ""
             self.log_fn(
                 f"  [AsyncEval it={it:02d} ({n_g}g, {sec:.1f}s, q={self.queue.qsize()})] "
-                f"vs{mid_lbl}={vs_mid:5.1f}%{mid_osr_s} | vsS3={vs_s3:5.1f}%{s3_osr_s} | overall={overall:5.1f}% |{vs_b_str}{tags}"
+                f"vs{mid_lbl}={vs_mid:5.1f}%{mid_osr_s} | vsS3={vs_s3:5.1f}%{s3_osr_s} | overall_k2={overall:5.1f}% |{vs_b_str}{tags}"
             )
 
         with self.eval_csv_path.open("a", newline="", encoding="utf-8") as f:
@@ -539,16 +549,17 @@ def _worker_main() -> None:
         # 2. vs SearchBot(d=3)
         r_s3 = play_match_batched(cand_bot, s3_bot, n_games=args.eval_games, seed=9700)
 
-        overall_score = 0.5 * (r_mid.score_a + r_s3.score_a)
+        overall_score = 0.5 * (r_mid.osr_k2 + r_s3.osr_k2)
 
         # 3. vs Best (skipped for baseline iter 0)
         vs_best_pct: float | None = None
         osr_best_pct: float | None = None
+        selo_best_val: float | None = None
         z_best_val: float | None = None
         promoted = False
         champion = False
         if is_baseline:
-            best_s3_score = max(best_s3_score, r_s3.score_a)
+            best_s3_score = max(best_s3_score, r_s3.osr_k2)
             if overall_score > best_overall_score:
                 best_overall_score = overall_score
                 _atomic_torch_save(
@@ -558,9 +569,14 @@ def _worker_main() -> None:
                         "engine_meta": engine_metadata(),
                         "iteration": it,
                         "vs_mid": r_mid.score_a * 100.0,
+                        "osr_k2_mid": r_mid.osr_k2 * 100.0,
+                        "safe_elo_mid": r_mid.safe_elo_95,
                         "mid_label": anchor_label,
                         "vs_s3": r_s3.score_a * 100.0,
-                        "overall": overall_score * 100.0,
+                        "osr_k2_s3": r_s3.osr_k2 * 100.0,
+                        "safe_elo_s3": r_s3.safe_elo_95,
+                        "overall_k2": overall_score * 100.0,
+                        "overall": 0.5 * (r_mid.score_a + r_s3.score_a) * 100.0,
                     },
                     run_dir / "champion_overall.pt",
                 )
@@ -573,11 +589,12 @@ def _worker_main() -> None:
             )
             r_b = play_match_batched(cand_bot, best_bot, n_games=args.eval_games, seed=9900 + it * 31)
             vs_best_pct = r_b.score_a * 100.0
-            osr_best_pct = r_b.outsmart_ratio * 100.0
+            osr_best_pct = r_b.osr_k2 * 100.0
+            selo_best_val = r_b.safe_elo_95
             z_best_val = r_b.penta_z
 
-            if r_s3.score_a > best_s3_score:
-                best_s3_score = r_s3.score_a
+            if r_s3.osr_k2 > best_s3_score:
+                best_s3_score = r_s3.osr_k2
                 _atomic_torch_save(
                     {
                         "model_state_dict": cand_sd_cpu,
@@ -585,6 +602,8 @@ def _worker_main() -> None:
                         "engine_meta": engine_metadata(),
                         "iteration": it,
                         "vs_s3": r_s3.score_a * 100.0,
+                        "osr_k2_s3": r_s3.osr_k2 * 100.0,
+                        "safe_elo_s3": r_s3.safe_elo_95,
                     },
                     run_dir / "best_vs_s3.pt",
                 )
@@ -598,9 +617,14 @@ def _worker_main() -> None:
                         "engine_meta": engine_metadata(),
                         "iteration": it,
                         "vs_mid": r_mid.score_a * 100.0,
+                        "osr_k2_mid": r_mid.osr_k2 * 100.0,
+                        "safe_elo_mid": r_mid.safe_elo_95,
                         "mid_label": anchor_label,
                         "vs_s3": r_s3.score_a * 100.0,
-                        "overall": overall_score * 100.0,
+                        "osr_k2_s3": r_s3.osr_k2 * 100.0,
+                        "safe_elo_s3": r_s3.safe_elo_95,
+                        "overall_k2": overall_score * 100.0,
+                        "overall": 0.5 * (r_mid.score_a + r_s3.score_a) * 100.0,
                     },
                     run_dir / "champion_overall.pt",
                 )
@@ -615,9 +639,14 @@ def _worker_main() -> None:
                         "engine_meta": engine_metadata(),
                         "iteration": it,
                         "vs_mid": r_mid.score_a * 100.0,
+                        "osr_k2_mid": r_mid.osr_k2 * 100.0,
+                        "safe_elo_mid": r_mid.safe_elo_95,
                         "mid_label": anchor_label,
                         "vs_s3": r_s3.score_a * 100.0,
-                        "overall": overall_score * 100.0,
+                        "osr_k2_s3": r_s3.osr_k2 * 100.0,
+                        "safe_elo_s3": r_s3.safe_elo_95,
+                        "overall_k2": overall_score * 100.0,
+                        "overall": 0.5 * (r_mid.score_a + r_s3.score_a) * 100.0,
                     },
                     best_ckpt_path,
                 )
@@ -635,13 +664,16 @@ def _worker_main() -> None:
             "eval_games": args.eval_games,
             "sec": round(time.perf_counter() - t0, 1),
             "vs_mid": round(r_mid.score_a * 100.0, 2),
-            "osr_mid": round(r_mid.outsmart_ratio * 100.0, 2),
+            "osr_k2_mid": round(r_mid.osr_k2 * 100.0, 2),
+            "safe_elo_mid": round(r_mid.safe_elo_95, 1),
             "mid_label": anchor_label,
             "vs_s3": round(r_s3.score_a * 100.0, 2),
-            "osr_s3": round(r_s3.outsmart_ratio * 100.0, 2),
+            "osr_k2_s3": round(r_s3.osr_k2 * 100.0, 2),
+            "safe_elo_s3": round(r_s3.safe_elo_95, 1),
             "overall": round(overall_score * 100.0, 2),
             "vs_best": None if vs_best_pct is None else round(vs_best_pct, 2),
-            "osr_best": None if osr_best_pct is None else round(osr_best_pct, 2),
+            "osr_k2_best": None if osr_best_pct is None else round(osr_best_pct, 2),
+            "safe_elo_best": None if selo_best_val is None else round(selo_best_val, 1),
             "z_best": None if z_best_val is None else round(z_best_val, 2),
             "promoted": promoted,
             "champion": champion,

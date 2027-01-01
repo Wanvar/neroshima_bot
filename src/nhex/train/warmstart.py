@@ -254,6 +254,7 @@ def parse_args() -> argparse.Namespace:
 
     # Architecture preset (individual flags override the chosen preset when explicitly set)
     p.add_argument("--preset", type=str, default="medium", choices=tuple(MODEL_PRESETS))
+    p.add_argument("--arch-version", type=int, default=None, choices=(1, 2, 3, 4), help="Override HexHybridNet arch_version (3=v3, 4=v4 tactical planes)")
     p.add_argument("--d-model", type=int, default=None)
     p.add_argument("--d-edge", type=int, default=None)
     p.add_argument("--nhead", type=int, default=None)
@@ -353,8 +354,28 @@ def main() -> None:
             tr_policies = tr_pol_mask = tr_legal_masks = None
             tr_occ = tr_surv = tr_bhq = tr_st_v = tr_opp_act = tr_opp_val = None
 
+        model_config = get_model_preset(args.preset)
+        overrides = {
+            "arch_version": args.arch_version,
+            "d_model": args.d_model,
+            "d_edge": args.d_edge,
+            "nhead": args.nhead,
+            "num_layers": args.num_layers,
+            "dim_feedforward": args.dim_ff,
+            "d_policy_pair": args.d_policy_pair,
+            "dropout": args.dropout,
+            "value_dropout": args.value_dropout,
+        }
+        for k, v in overrides.items():
+            if v is not None:
+                model_config[k] = v
+        model = HexHybridNet(**model_config).to(device)
+        use_v4 = model.arch_version >= 4
+        n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        log(f"[model] HexHybridNet preset={args.preset} | config={model_config} | params={n_params:,}")
+
         # Pre-encode validation set once onto GPU
-        va_encoded = encode_full.encode_states(states_np[split_idx:])
+        va_encoded = encode_full.encode_states(states_np[split_idx:], include_v4=use_v4)
         va_masks = encode_full.legal_policy_masks_batch(states_np[split_idx:])
         if use_shards_mode:
             va_pol_t = torch.from_numpy(np.ascontiguousarray(policies_np[split_idx:])).to(device)
@@ -364,6 +385,17 @@ def main() -> None:
             va_pol_t = None
             va_pm_t = None
             va_act_t = torch.from_numpy(np.ascontiguousarray(actions_np[split_idx:].astype(np.int64))).to(device)
+
+        va_bt_t = (
+            torch.from_numpy(np.ascontiguousarray(va_encoded.board_tactical)).to(device)
+            if use_v4 and va_encoded.board_tactical is not None
+            else None
+        )
+        va_gt_t = (
+            torch.from_numpy(np.ascontiguousarray(va_encoded.global_tactical)).to(device)
+            if use_v4 and va_encoded.global_tactical is not None
+            else None
+        )
 
         val_tensors = (
             torch.from_numpy(np.ascontiguousarray(va_encoded.board_feats)).to(device),
@@ -379,24 +411,6 @@ def main() -> None:
             torch.from_numpy(np.ascontiguousarray(hq_np[split_idx:])).to(device),
         )
         log(f"[data] mode={'shards_distill' if use_shards_mode else 'searchbot'} | train={split_idx:,}, val={n_total - split_idx:,}")
-
-        model_config = get_model_preset(args.preset)
-        overrides = {
-            "d_model": args.d_model,
-            "d_edge": args.d_edge,
-            "nhead": args.nhead,
-            "num_layers": args.num_layers,
-            "dim_feedforward": args.dim_ff,
-            "d_policy_pair": args.d_policy_pair,
-            "dropout": args.dropout,
-            "value_dropout": args.value_dropout,
-        }
-        for k, v in overrides.items():
-            if v is not None:
-                model_config[k] = v
-        model = HexHybridNet(**model_config).to(device)
-        n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-        log(f"[model] HexHybridNet preset={args.preset} | config={model_config} | params={n_params:,}")
 
         optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -428,7 +442,7 @@ def main() -> None:
                 else:
                     rot_steps = np.zeros(split_idx, dtype=np.int8)
                 _augment_supervised_c6_jit(tr_states, tr_actions, rot_steps, rot_states, rot_actions, rot_masks)
-                tr_enc = encode_full.encode_states(rot_states)
+                tr_enc = encode_full.encode_states(rot_states, include_v4=use_v4)
 
             perm = rng.permutation(split_idx)
             model.train()
@@ -453,7 +467,7 @@ def main() -> None:
                             )
                         else:
                             st_b, pol_b, lm_b = encode_full.augment_batch_c6(st_b, pol_b, lm_b, rng)
-                    enc_b = encode_full.encode_states(st_b)
+                    enc_b = encode_full.encode_states(st_b, include_v4=use_v4)
                     target_pol = torch.from_numpy(pol_b).to(device, non_blocking=True)
                     lm = torch.from_numpy(lm_b).to(device, non_blocking=True)
                     pm_t = torch.from_numpy(tr_pol_mask[idx]).to(device, non_blocking=True)
@@ -474,6 +488,16 @@ def main() -> None:
                     ohm = torch.from_numpy(tr_enc.opp_hand_mask[idx]).to(device, non_blocking=True)
                     ds = torch.from_numpy(tr_enc.deck_stats[idx]).to(device, non_blocking=True)
                     gf = torch.from_numpy(tr_enc.global_feats[idx]).to(device, non_blocking=True)
+                    bt = (
+                        torch.from_numpy(tr_enc.board_tactical[idx]).to(device, non_blocking=True)
+                        if (use_v4 and tr_enc.board_tactical is not None)
+                        else None
+                    )
+                    gt = (
+                        torch.from_numpy(tr_enc.global_tactical[idx]).to(device, non_blocking=True)
+                        if (use_v4 and tr_enc.global_tactical is not None)
+                        else None
+                    )
                     lm = torch.from_numpy(rot_masks[idx]).to(device, non_blocking=True)
                     act_i = torch.from_numpy(rot_actions[idx]).to(device, non_blocking=True)
                     wdl_t = torch.from_numpy(tr_wdl[idx].astype(np.int64)).to(device, non_blocking=True)
@@ -486,7 +510,7 @@ def main() -> None:
                     if use_shards_mode:
                         out = model.forward_train_encoded(enc_b, device) if use_v3_aux else model.forward_encoded(enc_b, device)
                     else:
-                        out = model(bf, mhf, mhm, ohf, ohm, ds, gf)
+                        out = model(bf, mhf, mhm, ohf, ohm, ds, gf, board_tactical=bt, global_tactical=gt)
                     loss, _ = compute_az_loss(
                         out,
                         target_pol,
@@ -539,7 +563,9 @@ def main() -> None:
                         target_pol = _build_smoothed_targets(act_i, lm, args.label_smoothing)
                         pm_va = None
                     with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                        out = model(bf, mhf, mhm, ohf, ohm, ds, gf)
+                        bt_va = va_bt_t[start:end] if va_bt_t is not None else None
+                        gt_va = va_gt_t[start:end] if va_gt_t is not None else None
+                        out = model(bf, mhf, mhm, ohf, ohm, ds, gf, board_tactical=bt_va, global_tactical=gt_va)
                         _, m = compute_az_loss(
                             out, target_pol, wdl_t, hq_t, legal_mask=lm, policy_mask=pm_va, value_weight=args.wdl_weight
                         )

@@ -644,7 +644,7 @@ def train_on_buffer(
             else:
                 states_b, pol_b, mask_b = encode_full.augment_batch_c6(states_b, pol_b, mask_b, rng)
 
-        encoded = encode_full.encode_states(states_b)
+        encoded = encode_full.encode_states(states_b, include_v4=(model.arch_version >= 4))
         target_pol = torch.from_numpy(pol_b).to(device, non_blocking=True)
         target_wdl = torch.from_numpy(buffer.wdl[idx].astype(np.int64)).to(device, non_blocking=True)
         target_hq = torch.from_numpy(buffer.hq_hp[idx]).to(device, non_blocking=True)
@@ -855,6 +855,13 @@ def parse_args() -> argparse.Namespace:
         help="Model preset when starting from random weights (compact / medium / large)",
     )
     p.add_argument(
+        "--arch-version",
+        type=int,
+        default=None,
+        choices=(1, 2, 3, 4),
+        help="Override HexHybridNet arch_version when starting from random weights (3=v3, 4=v4 tactical planes)",
+    )
+    p.add_argument(
         "--resume",
         type=str,
         default="",
@@ -998,7 +1005,8 @@ def main() -> None:
         if resume_ckpt is not None:
             sd_res = resume_ckpt["model_state_dict"]
             model_config = dict(resume_ckpt["model_config"])
-            inferred_arch = 3 if "battle_surv_head.0.weight" in sd_res else (2 if "tile_embedding.0.weight" in sd_res else 1)
+            from ..models.compat import infer_arch_version
+            inferred_arch = infer_arch_version(sd_res)
             model_config.setdefault("arch_version", inferred_arch)
             model = HexHybridNet(**model_config).to(device)
             model.load_state_dict(sd_res, strict=True)
@@ -1012,6 +1020,8 @@ def main() -> None:
             log(f"[init] Verified & loaded warm-start checkpoint: {args.init_checkpoint} (arch_v{model.arch_version})")
         else:
             model_config = get_model_preset(args.preset)
+            if args.arch_version is not None:
+                model_config["arch_version"] = int(args.arch_version)
             model = HexHybridNet(**model_config).to(device)
             log(f"[init] Starting fresh HexHybridNet preset={args.preset} from random weights ({model_config})")
 

@@ -17,7 +17,7 @@ from ..encode import full as encode_full
 from ..engine import rules
 from ..mcts.endgame_solver import solve_endgame_jit
 from ..mcts.gumbel import GumbelConfig, _terminal_value, gumbel_search_batch
-from ..models.compat import inspect_checkpoint
+from ..models.compat import infer_arch_version, inspect_checkpoint
 from ..models.hex_hybrid_net import HexHybridNet
 from .base import Bot
 from .heuristic_bot import _randomize_both_undrawn
@@ -36,7 +36,7 @@ def load_hex_hybrid_checkpoint(
     ckpt = torch.load(path, map_location=dev, weights_only=False)
     cfg = ckpt.get("model_config", {})
     sd = ckpt["model_state_dict"]
-    inferred_arch = 3 if "battle_surv_head.0.weight" in sd else (2 if "tile_embedding.0.weight" in sd else 1)
+    inferred_arch = infer_arch_version(sd)
     arch_ver = int(cfg.get("arch_version", inferred_arch))
     model = HexHybridNet(
         d_model=cfg.get("d_model", 96),

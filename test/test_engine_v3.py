@@ -358,7 +358,11 @@ def test_6_encoder_buffs_net_leak_and_c6_symmetry():
                 perm[i, lo:hi] = rng.permutation(perm[i, lo:hi])
     e1 = encode_full.encode_states(states_arr)
     e2 = encode_full.encode_states(perm)
-    max_diff = max(float(np.max(np.abs(a.astype(np.float64) - b.astype(np.float64)))) for a, b in zip(e1, e2))
+    max_diff = max(
+        float(np.max(np.abs(a.astype(np.float64) - b.astype(np.float64))))
+        for a, b in zip(e1, e2)
+        if a is not None and b is not None
+    )
     assert max_diff == 0.0, f"Hidden-pile leak: {max_diff}"
 
     # Exact C6 equivariance across ALL 6 rotations!
@@ -1070,6 +1074,165 @@ def test_13_six_nh30_rule_fixes_and_pentanomial():
     print("[PASS] 13. All 6 NH 3.0 fixes (Push HQ, Transport Mod, Medic Mod/Chain/SingleAtk/UnivSoldier, QM multi-init, 3-bit slot mask CKM/Mother + C6 bit7) & OSR_k2/safeElo")
 
 
+def test_14_v4_tactical_planes_and_v3_compat():
+    import tempfile
+    from pathlib import Path
+    from src.nhex.bots.neural_bot import PolicyBot, load_hex_hybrid_checkpoint
+    from src.nhex.models.compat import engine_metadata, infer_arch_version, inspect_checkpoint
+    from src.nhex.models.hex_hybrid_net import HexHybridNet, compute_az_loss
+
+    def _dir_to(src: int, dst: int) -> int:
+        for d in range(defs.N_DIRS):
+            if int(board.NEIGHBORS[src, d]) == dst:
+                return d
+        raise ValueError(f"{src} not adjacent to {dst}")
+
+    # 1. Default encode_states leaves v4 planes as None (zero v1-v3 overhead)
+    g = _make_play_state(army1=defs.ARMY_HEGEMONY, army2=defs.ARMY_OUTPOST)
+    _put(g, 18, "heg_hq", defs.OWNER_P1)                                    # MY HQ @ 18
+    _put(g, 5, "out_hq", defs.OWNER_P2)                                     # OPP HQ @ 5
+    _put(g, 0, "out_hmg", defs.OWNER_P2, rot=3)                             # OPP HMG @ 0 shooting South (4->9->14->18), 2 shots!
+    _put(g, 12, "out_scout", defs.OWNER_P1, rot=_dir_to(12, 9))             # MY +1I aura -> empty hex 9
+    _put(g, 11, "bor_medic", defs.OWNER_P1, rot=_dir_to(11, 9))             # MY Medic aura -> empty hex 9
+    _put(g, 6, "mol_mother", defs.OWNER_P1, rot=_dir_to(6, 9))              # MY Mother extra_act -> empty hex 9
+    _put(g, 7, "heg_net_fighter", defs.OWNER_P2, rot=_dir_to(7, 9))         # OPP Net hazard -> empty hex 9
+    _put(g, 4, "out_saboteur", defs.OWNER_P2, rot=_dir_to(4, 9))            # OPP Saboteur hazard -> empty hex 9
+
+    enc_v3 = encode_full.encode_states(g.state[None, :])
+    assert enc_v3.board_tactical is None and enc_v3.global_tactical is None
+
+    enc_v4 = encode_full.encode_states(g.state[None, :], include_v4=True)
+    bt = enc_v4.board_tactical[0]
+    gt = enc_v4.global_tactical[0]
+    assert bt.shape == (defs.N_CELLS, encode_full.BOARD_TACTICAL_DIM)
+    assert gt.shape == (encode_full.GLOBAL_TACTICAL_DIM,)
+    assert np.allclose(enc_v4.board_feats, enc_v3.board_feats)
+    assert np.allclose(enc_v4.global_feats, enc_v3.global_feats)
+
+    # Check empty hex 9 auras, hazards, threat, and HQ bodyguard interception!
+    assert bt[9, encode_full.BT_IS_EMPTY] == 1.0
+    assert bt[18, encode_full.BT_IS_EMPTY] == 0.0
+    assert abs(bt[9, encode_full.BT_AURA_MY_INIT] - 1.0 / 3.0) < 1e-5
+    assert bt[9, encode_full.BT_AURA_MY_MEDIC] == 1.0
+    assert bt[9, encode_full.BT_AURA_MY_EXTRA_ACT] == 1.0
+    assert bt[9, encode_full.BT_HAZARD_OPP_NET] == 1.0
+    assert abs(bt[9, encode_full.BT_HAZARD_OPP_SABOTEUR] - 0.5) < 1e-5
+    # OPP HMG @ 0 shoots 2x1=2 dmg along 4->9->14->18 (passes through own Saboteur @ 4, hits MY HQ @ 18!)
+    assert abs(bt[9, encode_full.BT_THREAT_OPP_RANGED] - 0.5) < 1e-5
+    assert abs(bt[14, encode_full.BT_THREAT_OPP_RANGED] - 0.5) < 1e-5
+    assert abs(bt[18, encode_full.BT_THREAT_OPP_RANGED] - 0.5) < 1e-5
+    # Empty hexes 9 and 14 block OPP HMG from hitting MY HQ @ 18 (cell 4 is occupied by OPP Saboteur -> NOT empty!)
+    assert abs(bt[9, encode_full.BT_BLOCK_OPP_TO_MY_HQ] - 0.5) < 1e-5
+    assert abs(bt[14, encode_full.BT_BLOCK_OPP_TO_MY_HQ] - 0.5) < 1e-5
+    assert bt[4, encode_full.BT_BLOCK_OPP_TO_MY_HQ] == 0.0
+    assert bt[18, encode_full.BT_BLOCK_OPP_TO_MY_HQ] == 0.0
+    assert bt[10, encode_full.BT_BLOCK_OPP_TO_MY_HQ] == 0.0
+    # Immediate fast_battle sees MY HQ @ 18 take 2 dmg (2/20 = 0.10)
+    assert abs(gt[encode_full.GT_SIM_HQ_DMG_ME] - 0.10) < 1e-5
+    assert abs(gt[encode_full.GT_SIM_MY_HQ_REM] - 0.90) < 1e-5
+    assert gt[encode_full.GT_SIM_LETHAL_ME] == 0.0
+
+    # Place a friendly blocker on 9 -> LOS to 14 & 18 is now blocked!
+    g_blk = g.copy()
+    _put(g_blk, 9, "heg_ganger", defs.OWNER_P1, rot=0)
+    bt_blk = encode_full.encode_states(g_blk.state[None, :], include_v4=True).board_tactical[0]
+    assert bt_blk[14, encode_full.BT_THREAT_OPP_RANGED] == 0.0
+    assert bt_blk[18, encode_full.BT_THREAT_OPP_RANGED] == 0.0
+    assert bt_blk[14, encode_full.BT_BLOCK_OPP_TO_MY_HQ] == 0.0
+
+    # 2. Lethal detector + Gauss piercing (never blocked!)
+    g_leth = _make_play_state(army1=defs.ARMY_MOLOCH, army2=defs.ARMY_BORGO)
+    _put(g_leth, 18, "mol_hq", defs.OWNER_P1)
+    _put(g_leth, 0, "bor_hq", defs.OWNER_P2)
+    g_leth.cells[0, defs.COL_DMG] = 19  # 1 HP left!
+    _put(g_leth, 9, "mol_gauss_cannon", defs.OWNER_P1, rot=0)  # Gauss shoots North: 4 -> 0!
+    enc_l = encode_full.encode_states(g_leth.state[None, :], include_v4=True)
+    assert enc_l.board_tactical[0, 4, encode_full.BT_THREAT_MY_GAUSS] > 0.0
+    assert enc_l.board_tactical[0, 4, encode_full.BT_BLOCK_MY_TO_OPP_HQ] == 0.0  # Gauss cannot be bodyguard-blocked!
+    assert enc_l.global_tactical[0, encode_full.GT_SIM_LETHAL_OPP] == 1.0
+    assert enc_l.global_tactical[0, encode_full.GT_SIM_OPP_HQ_REM] == 0.0
+    assert enc_l.board_tactical[0, 0, encode_full.BT_SIM_SURVIVES] == 0.0
+
+    # 3. Zero hidden-pile leak on v4 planes
+    s_shuf = g.state.copy()
+    rng = np.random.default_rng(12345)
+    for p_idx in range(2):
+        off = defs.PILES_OFF + p_idx * defs.PILE_LEN
+        unseen = int(s_shuf[defs.PILE_PTR_OFF + p_idx]) + int(s_shuf[defs.HAND_LEN_OFF + p_idx])
+        s_shuf[off + unseen: off + defs.PILE_LEN] = rng.permutation(s_shuf[off + unseen: off + defs.PILE_LEN])
+    enc_shuf = encode_full.encode_states(s_shuf[None, :], include_v4=True)
+    assert np.array_equal(enc_v4.board_tactical, enc_shuf.board_tactical), "Hidden-pile leak in board_tactical!"
+    assert np.array_equal(enc_v4.global_tactical, enc_shuf.global_tactical), "Hidden-pile leak in global_tactical!"
+
+    # 4. Exact C6 equivariance of board_tactical & invariance of global_tactical
+    s_rot = np.empty_like(g.state)
+    for r in range(defs.N_ROTS):
+        encode_full.rotate_state_c6(g.state, r, s_rot)
+        enc_r = encode_full.encode_states(s_rot[None, :], include_v4=True)
+        for c in range(defs.N_CELLS):
+            dst_c = int(board.ROT_CELL[r, c])
+            assert np.allclose(enc_r.board_tactical[0, dst_c], bt[c], atol=1e-5), f"C6 mismatch at rot={r}, cell={c}"
+        assert np.allclose(enc_r.global_tactical[0], gt, atol=1e-5), f"global_tactical C6 mismatch at rot={r}"
+
+    # 5. HexHybridNet v3 & v4 coexistence, compat, CUDA Graphs, loss & live Arena
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    cfg_v3 = dict(d_model=64, d_edge=24, nhead=4, num_layers=2, dim_feedforward=128, d_policy_pair=32, arch_version=3)
+    cfg_v4 = dict(d_model=64, d_edge=24, nhead=4, num_layers=2, dim_feedforward=128, d_policy_pair=32, arch_version=4)
+    m_v3 = HexHybridNet(**cfg_v3).to(device)
+    m_v4 = HexHybridNet(**cfg_v4).to(device)
+    assert infer_arch_version(m_v3.state_dict()) == 3
+    assert infer_arch_version(m_v4.state_dict()) == 4
+
+    # Training forward + loss check (v4 skips E1 battle head, keeps E4 + E5!)
+    out_v4_tr = m_v4.forward_train_encoded(enc_v4, device)
+    assert out_v4_tr.battle_surv_logits is None and out_v4_tr.battle_hq_pred is None
+    assert out_v4_tr.st_val_pred is not None and out_v4_tr.opp_cell_logits is not None
+    lm = torch.from_numpy(encode_full.legal_policy_masks_batch(g.state[None, :])).to(device)
+    tp = lm.float() / lm.float().sum(dim=-1, keepdim=True).clamp(min=1.0)
+    loss_v4, _ = compute_az_loss(
+        out_v4_tr, tp, torch.tensor([0], device=device), torch.tensor([[0.5, 0.5]], device=device),
+        legal_mask=lm,
+        short_term_v=torch.tensor([0.2], device=device),
+        opp_next_act=torch.tensor([9], device=device),
+        opp_next_valid=torch.tensor([1.0], device=device),
+    )
+    assert torch.isfinite(loss_v4)
+
+    # Save/inspect/load both v3 & v4 (even without arch_version in model_config!)
+    with tempfile.TemporaryDirectory() as td:
+        p3 = Path(td) / "v3.pt"
+        p4 = Path(td) / "v4.pt"
+        cfg3_no_av = {k: v for k, v in cfg_v3.items() if k != "arch_version"}
+        cfg4_no_av = {k: v for k, v in cfg_v4.items() if k != "arch_version"}
+        torch.save({"model_state_dict": m_v3.state_dict(), "model_config": cfg3_no_av, "engine_meta": engine_metadata(), "iteration": 1}, p3)
+        torch.save({"model_state_dict": m_v4.state_dict(), "model_config": cfg4_no_av, "engine_meta": engine_metadata(), "iteration": 1}, p4)
+        rep3 = inspect_checkpoint(p3)
+        rep4 = inspect_checkpoint(p4)
+        assert rep3.compatible, f"v3 compat failed: {rep3.errors}"
+        assert rep4.compatible, f"v4 compat failed: {rep4.errors}"
+        lm3, _ = load_hex_hybrid_checkpoint(p3, device=device, verify=True)
+        lm4, _ = load_hex_hybrid_checkpoint(p4, device=device, verify=True)
+        assert lm3.arch_version == 3 and lm4.arch_version == 4
+
+        if device.type == "cuda":
+            lm3.enable_cuda_graphs(buckets=(1, 4, 8))
+            lm4.enable_cuda_graphs(buckets=(1, 4, 8))
+        res = play_match_batched(
+            PolicyBot(lm4, device=device, name="v4"),
+            PolicyBot(lm3, device=device, name="v3"),
+            n_games=4, seed=999, validate=True,
+        )
+        assert res.games == 4
+
+    # Also verify existing production v3 checkpoint remains 100% compatible!
+    prod_v3 = Path(__file__).resolve().parents[1] / "runs" / "az_v5_large_v3_300it" / "champion_overall.pt"
+    if prod_v3.exists():
+        rep_prod = inspect_checkpoint(prod_v3)
+        assert rep_prod.compatible, f"Production v3 checkpoint broke compat: {rep_prod.errors}"
+
+    print("[PASS] 14. HexHybridNet v4 tactical planes (auras, threats, bodyguard LOS, fast_battle, 0-leak, C6) & v3 coexistence")
+
+
 if __name__ == "__main__":
     test_1_armies_and_decks()
     test_2_nets_chains_and_mutual()
@@ -1084,4 +1247,5 @@ if __name__ == "__main__":
     test_11_moloch_bomb_clown_gauss_mother()
     test_12_outpost_hq_saboteur_recon_scoper()
     test_13_six_nh30_rule_fixes_and_pentanomial()
+    test_14_v4_tactical_planes_and_v3_compat()
     print("\nALL ENGINE V5 (ALL 4 BASE NEUROSHIMA HEX 3.0 ARMIES) TESTS PASSED!")

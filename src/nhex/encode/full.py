@@ -38,15 +38,20 @@ from ..tiles import (
     HAS_ENEMY_INIT,
     HAS_EXTRA_ACT,
     HAS_MEDIC,
+    HAS_MELEE,
     HAS_MOD_INIT,
     HAS_MOD_MELEE,
     HAS_MOD_RANGED,
+    HAS_NET,
+    HAS_PIERCING,
     HAS_QM,
+    HAS_RANGED,
     HAS_SCOPER,
     HAS_TRANSPORT,
     HP,
     INIT_MASK,
     IS_CLOWN,
+    IS_HQ,
     IS_MOBILE,
     IS_RECON,
     MOD_ENEMY_INIT_ROT,
@@ -129,6 +134,48 @@ GLOBAL_FEAT_DIM = 4 + defs.N_STAGES + defs.N_ATOKS + 11 + 2 * defs.N_ARMIES + 2 
 assert GLOBAL_FEAT_DIM == 47
 DECK_STAT_DIM = 3  # [count_norm, p_single, p_next_draw]
 
+# --------------------------------------------------------------------------- #
+# v4 Board-only & Global Tactical Input Planes (opt-in via include_v4=True;
+# preserves TILE_FEAT_DIM=82 & GLOBAL_FEAT_DIM=47 for v1/v2/v3 zero-overhead!)
+# --------------------------------------------------------------------------- #
+BT_IS_EMPTY = 0              # 1.0 if cell is empty else 0.0
+BT_AURA_MY_MELEE = 1         # incoming friendly/hijacked +melee aura / 3
+BT_AURA_MY_RANGED = 2        # incoming friendly/hijacked +ranged aura / 3
+BT_AURA_MY_INIT = 3          # incoming friendly/hijacked +init aura / 3
+BT_AURA_MY_MEDIC = 4         # adjacent active friendly/hijacked Medic points here
+BT_AURA_MY_TRANSPORT = 5     # adjacent active friendly/hijacked Transport points here
+BT_AURA_MY_QM = 6            # adjacent active friendly/hijacked Quartermaster points here
+BT_AURA_MY_EXTRA_ACT = 7     # incoming friendly/hijacked Mother / Outpost HQ extra action
+BT_HAZARD_OPP_NET = 8        # un-netted enemy Net points at this hex
+BT_HAZARD_OPP_SABOTEUR = 9   # un-netted enemy Saboteur -init / 2
+BT_HAZARD_OPP_SCOPER = 10    # un-netted enemy Scoper points at this hex
+BT_THREAT_OPP_MELEE = 11     # total incoming enemy melee dmg (eff * n_acts) / 4
+BT_THREAT_OPP_RANGED = 12    # total incoming enemy ranged dmg along unobstructed LOS / 4
+BT_THREAT_OPP_GAUSS = 13     # total incoming enemy Gauss piercing dmg / 4
+BT_THREAT_OPP_MAX_INIT = 14  # max initiative of enemy attacks hitting this hex / 8
+BT_THREAT_MY_MELEE = 15      # total incoming MY melee dmg (eff * n_acts) / 4
+BT_THREAT_MY_RANGED = 16     # total incoming MY ranged dmg along unobstructed LOS / 4
+BT_THREAT_MY_GAUSS = 17      # total incoming MY Gauss piercing dmg / 4
+BT_AURA_MY_NET = 18          # un-netted MY Net points at this hex
+BT_BLOCK_OPP_TO_MY_HQ = 19   # empty-hex bodyguard: enemy ranged dmg to MY HQ blocked here / 4
+BT_BLOCK_MY_TO_OPP_HQ = 20   # empty-hex LOS: MY ranged dmg to OPP HQ passing through here / 4
+BT_SIM_SURVIVES = 21         # exact immediate fast_battle: 1.0 if occupied tile survives
+BT_SIM_DMG_TAKEN = 22        # exact immediate fast_battle: normalized dmg taken (1.0 if killed)
+BT_SIM_REM_HP_RATIO = 23     # exact immediate fast_battle: post-battle rem_hp / max_hp
+BOARD_TACTICAL_DIM = 24
+assert BOARD_TACTICAL_DIM == 24
+
+GT_SIM_HQ_DMG_ME = 0         # immediate fast_battle dmg to MY HQ / 20
+GT_SIM_HQ_DMG_OPP = 1        # immediate fast_battle dmg to OPP HQ / 20
+GT_SIM_HQ_DMG_DIFF = 2       # (dmg_opp - dmg_me) / 20
+GT_SIM_MY_HQ_REM = 3         # post-battle MY effective HQ HP / 20
+GT_SIM_OPP_HQ_REM = 4        # post-battle OPP effective HQ HP / 20
+GT_SIM_LETHAL_OPP = 5        # 1.0 if immediate battle destroys OPP HQ
+GT_SIM_LETHAL_ME = 6         # 1.0 if immediate battle destroys MY HQ
+GT_SIM_UNIT_DIFF = 7         # clamped (surviving my non-HQ - opp non-HQ) / 10
+GLOBAL_TACTICAL_DIM = 8
+assert GLOBAL_TACTICAL_DIM == 8
+
 # Union of all drawable tile types across all armies (used by DeckSetEncoder)
 DECK_TILE_TYPES = np.flatnonzero(DRAWABLE_ANY > 0).astype(np.int8)
 DECK_TILE_TYPES.setflags(write=False)
@@ -170,13 +217,15 @@ def build_deck_tile_base_feats(owner_slot: int) -> np.ndarray:
 
 
 class EncodedBatch(NamedTuple):
-    board_feats: np.ndarray      # float32[N, 19, 74]
-    my_hand_feats: np.ndarray    # float32[N, 3, 74]
+    board_feats: np.ndarray      # float32[N, 19, 82]
+    my_hand_feats: np.ndarray    # float32[N, 3, 82]
     my_hand_mask: np.ndarray     # bool[N, 3]
-    opp_hand_feats: np.ndarray   # float32[N, 3, 74]
+    opp_hand_feats: np.ndarray   # float32[N, 3, 82]
     opp_hand_mask: np.ndarray    # bool[N, 3]
     deck_stats: np.ndarray       # float32[N, 2, N_DECK_TYPES, 3]
-    global_feats: np.ndarray     # float32[N, 34]
+    global_feats: np.ndarray     # float32[N, 47]
+    board_tactical: np.ndarray | None = None   # v4 only: float32[N, 19, 24]
+    global_tactical: np.ndarray | None = None  # v4 only: float32[N, 8]
 
 
 # --------------------------------------------------------------------------- #
@@ -621,6 +670,491 @@ def encode_single_state(
 
 
 @njit(cache=True, nogil=True)
+def _compute_v4_tactical_features(
+    state,
+    cells,
+    me: int,
+    opp: int,
+    is_netted,
+    buff_m,
+    buff_r,
+    buff_i,
+    extra_act,
+    mod_own,
+    board_tac_out,
+    global_tac_out,
+):
+    """
+    Compute C6-equivariant, zero-hidden-leak v4 tactical input planes:
+      * Empty-hex friendly/hijacked aura fields, enemy hazard/attack threat fields,
+        and HQ ranged Line-of-Sight bodyguard interception planes (`board_tac_out[19, 24]`)
+      * Exact immediate `battle.fast_battle()` per-hex & global outcomes (`global_tac_out[8]`)
+    """
+    for c in range(defs.N_CELLS):
+        for f in range(BOARD_TACTICAL_DIM):
+            board_tac_out[c, f] = 0.0
+        if cells[c, defs.COL_TYPE] == defs.T_NONE:
+            board_tac_out[c, BT_IS_EMPTY] = 1.0
+    for g in range(GLOBAL_TACTICAL_DIM):
+        global_tac_out[g] = 0.0
+
+    # --- 1. Directional Aura Fields, Hazards, Attack Threats & HQ Bodyguard LOS ---
+    for src in range(defs.N_CELLS):
+        t = int(cells[src, defs.COL_TYPE])
+        if t == defs.T_NONE or is_netted[src] != 0:
+            continue
+        own = int(cells[src, defs.COL_OWNER])
+        eff_own = int(mod_own[src])
+        rot = int(cells[src, defs.COL_ROT])
+
+        # 1a. Friendly / Scoper-hijacked module & HQ auras on adjacent hexes (incl. empty!)
+        if eff_own == me:
+            if (
+                HAS_MOD_MELEE[t] != 0
+                or HAS_MOD_RANGED[t] != 0
+                or HAS_MOD_INIT[t] != 0
+                or HAS_MEDIC[t] != 0
+                or HAS_TRANSPORT[t] != 0
+                or HAS_QM[t] != 0
+                or HAS_EXTRA_ACT[t] != 0
+            ):
+                for d in range(defs.N_DIRS):
+                    nb = int(board.NEIGHBORS[src, d])
+                    if nb < 0:
+                        continue
+                    if HAS_MOD_MELEE[t] != 0:
+                        v = int(MOD_MELEE_ROT[t, rot, d])
+                        if v > 0:
+                            board_tac_out[nb, BT_AURA_MY_MELEE] += float(v) / BUFF_NORM
+                    if HAS_MOD_RANGED[t] != 0:
+                        v = int(MOD_RANGED_ROT[t, rot, d])
+                        if v > 0:
+                            board_tac_out[nb, BT_AURA_MY_RANGED] += float(v) / BUFF_NORM
+                    if HAS_MOD_INIT[t] != 0:
+                        v = int(MOD_INIT_ROT[t, rot, d])
+                        if v > 0:
+                            board_tac_out[nb, BT_AURA_MY_INIT] += float(v) / BUFF_NORM
+                    if HAS_MEDIC[t] != 0 and MOD_MEDIC_ROT[t, rot, d] > 0:
+                        board_tac_out[nb, BT_AURA_MY_MEDIC] = 1.0
+                    if HAS_TRANSPORT[t] != 0 and MOD_TRANSPORT_ROT[t, rot, d] > 0:
+                        board_tac_out[nb, BT_AURA_MY_TRANSPORT] = 1.0
+                    if HAS_QM[t] != 0 and MOD_QM_ROT[t, rot, d] > 0:
+                        board_tac_out[nb, BT_AURA_MY_QM] = 1.0
+                    if HAS_EXTRA_ACT[t] != 0:
+                        v = int(MOD_EXTRA_ACT_ROT[t, rot, d])
+                        if v > 0:
+                            board_tac_out[nb, BT_AURA_MY_EXTRA_ACT] += float(v)
+        elif HAS_ENEMY_INIT[t] != 0:
+            # Enemy-controlled Saboteur debuff field
+            for d in range(defs.N_DIRS):
+                nb = int(board.NEIGHBORS[src, d])
+                if nb >= 0:
+                    v = int(MOD_ENEMY_INIT_ROT[t, rot, d])
+                    if v > 0:
+                        board_tac_out[nb, BT_HAZARD_OPP_SABOTEUR] += float(v) / 2.0
+
+        # 1b. Enemy Scoper hazard & Directional Nets (own-based, un-netted)
+        if own == opp and HAS_SCOPER[t] != 0:
+            for d in range(defs.N_DIRS):
+                nb = int(board.NEIGHBORS[src, d])
+                if nb >= 0 and MOD_SCOPER_ROT[t, rot, d] > 0:
+                    board_tac_out[nb, BT_HAZARD_OPP_SCOPER] = 1.0
+
+        if HAS_NET[t] != 0:
+            col_net = BT_AURA_MY_NET if own == me else BT_HAZARD_OPP_NET
+            for d in range(defs.N_DIRS):
+                nb = int(board.NEIGHBORS[src, d])
+                if nb >= 0 and NET_ROT[t, rot, d] > 0:
+                    board_tac_out[nb, col_net] = 1.0
+
+        # 1c. Attack Threat Fields (melee, ranged LOS, Gauss) + HQ Bodyguard LOS
+        if INIT_MASK[t] != 0:
+            emask = battle.eff_init_mask(t, int(buff_i[src]), int(extra_act[src]))
+            n_acts = 0
+            max_init = -1
+            for lvl in range(N_INIT_SLOTS):
+                if (emask >> lvl) & 1:
+                    n_acts += 1
+                    max_init = lvl
+            if n_acts > 0:
+                src_is_hq = int(CATEGORY[t]) == CAT_HQ
+                is_opp_atk = own == opp
+                init_norm = float(max_init + 1) / float(N_INIT_SLOTS)
+                col_m = BT_THREAT_OPP_MELEE if is_opp_atk else BT_THREAT_MY_MELEE
+                col_r = BT_THREAT_OPP_RANGED if is_opp_atk else BT_THREAT_MY_RANGED
+                col_g = BT_THREAT_OPP_GAUSS if is_opp_atk else BT_THREAT_MY_GAUSS
+                col_blk = BT_BLOCK_OPP_TO_MY_HQ if is_opp_atk else BT_BLOCK_MY_TO_OPP_HQ
+                target_own = me if is_opp_atk else opp
+
+                if HAS_MELEE[t] != 0:
+                    bm_buff = int(buff_m[src])
+                    for d in range(defs.N_DIRS):
+                        bm = int(ATTACK_ROT[t, rot, d])
+                        if bm <= 0:
+                            continue
+                        nb = int(board.NEIGHBORS[src, d])
+                        if nb < 0:
+                            continue
+                        nb_t = int(cells[nb, defs.COL_TYPE])
+                        if src_is_hq and nb_t != defs.T_NONE and int(CATEGORY[nb_t]) == CAT_HQ:
+                            continue
+                        eff_m = bm + bm_buff
+                        if eff_m <= 0:
+                            continue
+                        board_tac_out[nb, col_m] += float(eff_m * n_acts) / ATK_NORM
+                        if is_opp_atk and init_norm > board_tac_out[nb, BT_THREAT_OPP_MAX_INIT]:
+                            board_tac_out[nb, BT_THREAT_OPP_MAX_INIT] = init_norm
+
+                if HAS_RANGED[t] != 0:
+                    br_buff = int(buff_r[src])
+                    for d in range(defs.N_DIRS):
+                        br = int(RANGED_ROT[t, rot, d])
+                        if br <= 0:
+                            continue
+                        eff_r = br + br_buff
+                        if eff_r <= 0:
+                            continue
+                        r_val = float(eff_r * n_acts) / ATK_NORM
+                        rlen = int(board.RAY_LEN[src, d])
+                        for step in range(rlen):
+                            tgt = int(board.RAYS[src, d, step])
+                            tgt_own = int(cells[tgt, defs.COL_OWNER])
+                            tgt_t = int(cells[tgt, defs.COL_TYPE])
+                            if tgt_own == target_own:
+                                if src_is_hq and int(CATEGORY[tgt_t]) == CAT_HQ:
+                                    break
+                                board_tac_out[tgt, col_r] += r_val
+                                if is_opp_atk and init_norm > board_tac_out[tgt, BT_THREAT_OPP_MAX_INIT]:
+                                    board_tac_out[tgt, BT_THREAT_OPP_MAX_INIT] = init_norm
+                                # Non-HQ shooter has unobstructed LOS to enemy HQ -> mark empty hexes in between!
+                                if (not src_is_hq) and int(CATEGORY[tgt_t]) == CAT_HQ:
+                                    for k in range(step):
+                                        mid = int(board.RAYS[src, d, k])
+                                        if cells[mid, defs.COL_TYPE] == defs.T_NONE:
+                                            board_tac_out[mid, col_blk] += r_val
+                                break
+                            else:
+                                board_tac_out[tgt, col_r] += r_val
+                                if is_opp_atk and init_norm > board_tac_out[tgt, BT_THREAT_OPP_MAX_INIT]:
+                                    board_tac_out[tgt, BT_THREAT_OPP_MAX_INIT] = init_norm
+
+                if HAS_PIERCING[t] != 0:
+                    for d in range(defs.N_DIRS):
+                        bp = int(PIERCING_ROT[t, rot, d])
+                        if bp <= 0:
+                            continue
+                        g_val = float(bp * n_acts) / ATK_NORM
+                        rlen = int(board.RAY_LEN[src, d])
+                        for step in range(rlen):
+                            tgt = int(board.RAYS[src, d, step])
+                            board_tac_out[tgt, col_g] += g_val
+                            if is_opp_atk and init_norm > board_tac_out[tgt, BT_THREAT_OPP_MAX_INIT]:
+                                board_tac_out[tgt, BT_THREAT_OPP_MAX_INIT] = init_norm
+
+    # --- 2. Exact Immediate `battle.fast_battle()` Per-Hex & Global Outcomes ---
+    sim_cells = np.empty((defs.N_CELLS, defs.CELL_BYTES), dtype=np.int8)
+    hp_before_me = 0
+    hp_before_opp = 0
+    my_hq_on_board = False
+    opp_hq_on_board = False
+
+    for c in range(defs.N_CELLS):
+        t = int(cells[c, defs.COL_TYPE])
+        o = int(cells[c, defs.COL_OWNER])
+        d = int(cells[c, defs.COL_DMG])
+        sim_cells[c, defs.COL_TYPE] = t
+        sim_cells[c, defs.COL_OWNER] = o
+        sim_cells[c, defs.COL_ROT] = cells[c, defs.COL_ROT]
+        sim_cells[c, defs.COL_DMG] = d
+        sim_cells[c, defs.COL_FLAGS] = cells[c, defs.COL_FLAGS]
+        if t != defs.T_NONE and IS_HQ[t] != 0:
+            rem = int(HP[t]) - d
+            if rem < 0:
+                rem = 0
+            if o == me:
+                hp_before_me = rem
+                my_hq_on_board = True
+            else:
+                hp_before_opp = rem
+                opp_hq_on_board = True
+
+    alive_buf = np.empty(defs.N_CELLS, dtype=np.int8)
+    dummy_log = np.empty((0, defs.LOG_COLS), dtype=np.int16)
+    battle.fast_battle(sim_cells, alive_buf, dummy_log, 0)
+
+    hp_after_me = 0
+    hp_after_opp = 0
+    surv_units_me = 0
+    surv_units_opp = 0
+
+    for c in range(defs.N_CELLS):
+        orig_t = int(cells[c, defs.COL_TYPE])
+        if orig_t == defs.T_NONE:
+            continue
+        sim_t = int(sim_cells[c, defs.COL_TYPE])
+        if sim_t != defs.T_NONE:
+            board_tac_out[c, BT_SIM_SURVIVES] = 1.0
+            hp = float(HP[orig_t])
+            orig_dmg = int(cells[c, defs.COL_DMG])
+            sim_dmg = int(sim_cells[c, defs.COL_DMG])
+            delta = sim_dmg - orig_dmg
+            if delta < 0:
+                delta = 0
+            is_hq = int(IS_HQ[orig_t]) != 0
+            dmg_scale = HQ_MAX_HP if is_hq else MAX_UNIT_HP
+            d_norm = float(delta) / dmg_scale
+            if d_norm > 1.0:
+                d_norm = 1.0
+            board_tac_out[c, BT_SIM_DMG_TAKEN] = d_norm
+            rem_f = hp - float(sim_dmg)
+            if rem_f < 0.0:
+                rem_f = 0.0
+            board_tac_out[c, BT_SIM_REM_HP_RATIO] = (rem_f / hp) if hp > 0.0 else 0.0
+
+            o = int(sim_cells[c, defs.COL_OWNER])
+            if is_hq:
+                rem_i = int(HP[orig_t]) - sim_dmg
+                if rem_i < 0:
+                    rem_i = 0
+                if o == me:
+                    hp_after_me = rem_i
+                else:
+                    hp_after_opp = rem_i
+            else:
+                if o == me:
+                    surv_units_me += 1
+                else:
+                    surv_units_opp += 1
+        else:
+            board_tac_out[c, BT_SIM_SURVIVES] = 0.0
+            board_tac_out[c, BT_SIM_DMG_TAKEN] = 1.0
+            board_tac_out[c, BT_SIM_REM_HP_RATIO] = 0.0
+
+    dmg_me = hp_before_me - hp_after_me
+    if dmg_me < 0:
+        dmg_me = 0
+    dmg_opp = hp_before_opp - hp_after_opp
+    if dmg_opp < 0:
+        dmg_opp = 0
+
+    eff_after_me = 20 if ((not my_hq_on_board) and rules._has_hq_in_hand(state, me)) else hp_after_me
+    eff_after_opp = 20 if ((not opp_hq_on_board) and rules._has_hq_in_hand(state, opp)) else hp_after_opp
+
+    global_tac_out[GT_SIM_HQ_DMG_ME] = float(dmg_me) / HQ_MAX_HP
+    global_tac_out[GT_SIM_HQ_DMG_OPP] = float(dmg_opp) / HQ_MAX_HP
+    global_tac_out[GT_SIM_HQ_DMG_DIFF] = float(dmg_opp - dmg_me) / HQ_MAX_HP
+    global_tac_out[GT_SIM_MY_HQ_REM] = float(eff_after_me) / HQ_MAX_HP
+    global_tac_out[GT_SIM_OPP_HQ_REM] = float(eff_after_opp) / HQ_MAX_HP
+    global_tac_out[GT_SIM_LETHAL_OPP] = 1.0 if (opp_hq_on_board and hp_before_opp > 0 and hp_after_opp == 0) else 0.0
+    global_tac_out[GT_SIM_LETHAL_ME] = 1.0 if (my_hq_on_board and hp_before_me > 0 and hp_after_me == 0) else 0.0
+    udiff = float(surv_units_me - surv_units_opp) / 10.0
+    if udiff < -1.0:
+        udiff = -1.0
+    elif udiff > 1.0:
+        udiff = 1.0
+    global_tac_out[GT_SIM_UNIT_DIFF] = udiff
+
+
+@njit(cache=True, nogil=True)
+def encode_single_state_v4(
+    state,
+    board_out,
+    my_hand_out,
+    my_hand_mask_out,
+    opp_hand_out,
+    opp_hand_mask_out,
+    deck_stats_out,
+    global_out,
+    board_tac_out,
+    global_tac_out,
+):
+    me = int(state[defs.META_PLAYER])
+    opp = 3 - me
+
+    cells = state[defs.BOARD_OFF: defs.BOARD_OFF + defs.BOARD_LEN].reshape(defs.N_CELLS, defs.CELL_BYTES)
+    pending = state[defs.PENDING_DMG_OFF: defs.PENDING_DMG_OFF + defs.PENDING_DMG_LEN]
+
+    is_netted = np.empty(defs.N_CELLS, dtype=np.int8)
+    buff_m = np.empty(defs.N_CELLS, dtype=np.int8)
+    buff_r = np.empty(defs.N_CELLS, dtype=np.int8)
+    buff_i = np.empty(defs.N_CELLS, dtype=np.int8)
+    has_tr = np.empty(defs.N_CELLS, dtype=np.int8)
+    has_med = np.empty(defs.N_CELLS, dtype=np.int8)
+    has_qm = np.empty(defs.N_CELLS, dtype=np.int8)
+    extra_act = np.empty(defs.N_CELLS, dtype=np.int8)
+    mod_own = np.empty(defs.N_CELLS, dtype=np.int8)
+    has_recon = np.empty(3, dtype=np.int8)
+    battle.compute_board_modifiers(
+        cells, is_netted, buff_m, buff_r, buff_i, has_tr, has_med, has_qm, extra_act, mod_own, has_recon
+    )
+
+    src_sel = int(state[defs.META_SRC_CELL])
+    aux_sel = int(state[defs.META_AUX_CELL])
+    in_battle = int(state[defs.META_BATTLE_INIT]) >= 0
+
+    for c in range(defs.N_CELLS):
+        t = int(cells[c, defs.COL_TYPE])
+        if t == defs.T_NONE:
+            for f in range(TILE_FEAT_DIM):
+                board_out[c, f] = 0.0
+            continue
+        owner = int(cells[c, defs.COL_OWNER])
+        rot = int(cells[c, defs.COL_ROT])
+        dmg = int(cells[c, defs.COL_DMG])
+        flags = int(cells[c, defs.COL_FLAGS]) & 0xFF
+        owner_slot = 0 if owner == me else 1
+
+        avail_tr = 1 if ((not in_battle) and has_tr[c] != 0 and is_netted[c] == 0 and (flags & defs.CFLAG_USED_TRANSPORT) == 0) else 0
+        avail_mob = 1 if ((not in_battle) and IS_MOBILE[t] != 0 and is_netted[c] == 0 and (flags & defs.CFLAG_USED_MOBILITY) == 0) else 0
+        hijacked = 1 if int(mod_own[c]) != owner else 0
+        sel = 1 if (c == src_sel or c == aux_sel) else 0
+
+        _write_tile_feat(
+            board_out[c],
+            t, rot, dmg, int(pending[c]), owner_slot,
+            int(buff_m[c]), int(buff_r[c]), int(buff_i[c]),
+            int(is_netted[c]), avail_tr, avail_mob,
+            int(has_med[c]), int(has_qm[c]), int(extra_act[c]), hijacked, sel,
+        )
+
+    me_idx = me - 1
+    me_pile_off = defs.PILES_OFF + me_idx * defs.PILE_LEN
+    me_ptr = int(state[defs.PILE_PTR_OFF + me_idx])
+    me_hlen = int(state[defs.HAND_LEN_OFF + me_idx])
+    for h in range(defs.HAND_SIZE):
+        if h < me_hlen:
+            my_hand_mask_out[h] = True
+            t = int(state[me_pile_off + me_ptr + h])
+            _write_tile_feat(my_hand_out[h], t, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        else:
+            my_hand_mask_out[h] = False
+            for f in range(TILE_FEAT_DIM):
+                my_hand_out[h, f] = 0.0
+
+    opp_idx = opp - 1
+    opp_pile_off = defs.PILES_OFF + opp_idx * defs.PILE_LEN
+    opp_ptr = int(state[defs.PILE_PTR_OFF + opp_idx])
+    opp_hlen = int(state[defs.HAND_LEN_OFF + opp_idx])
+    for h in range(defs.HAND_SIZE):
+        if h < opp_hlen:
+            opp_hand_mask_out[h] = True
+            t = int(state[opp_pile_off + opp_ptr + h])
+            _write_tile_feat(opp_hand_out[h], t, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        else:
+            opp_hand_mask_out[h] = False
+            for f in range(TILE_FEAT_DIM):
+                opp_hand_out[h, f] = 0.0
+
+    my_deck_left = _fill_deck_stats(state, me, deck_stats_out[0])
+    opp_deck_left = _fill_deck_stats(state, opp, deck_stats_out[1])
+
+    for g in range(GLOBAL_FEAT_DIM):
+        global_out[g] = 0.0
+    off = 0
+    phase = int(state[defs.META_PHASE])
+    if 0 <= phase < 4:
+        global_out[off + phase] = 1.0
+    off += 4
+    stage = int(state[defs.META_STAGE])
+    if 0 <= stage < defs.N_STAGES:
+        global_out[off + stage] = 1.0
+    off += defs.N_STAGES
+    atok = int(state[defs.META_ACTIVE_TOKEN])
+    if 0 <= atok < defs.N_ATOKS:
+        global_out[off + atok] = 1.0
+    off += defs.N_ATOKS
+    turn_norm = float(state[defs.META_TURN]) / 80.0
+    global_out[off + 0] = turn_norm if turn_norm < 1.5 else 1.5
+    global_out[off + 1] = float(state[defs.META_PLACEMENTS_LEFT]) / float(defs.MAX_PLACEMENTS)
+    global_out[off + 2] = float(state[defs.META_FINAL_LEFT]) / float(defs.FINAL_TURNS)
+    global_out[off + 3] = float(my_deck_left) / float(defs.DECK_LEN)
+    global_out[off + 4] = float(opp_deck_left) / float(defs.DECK_LEN)
+    global_out[off + 5] = 1.0 if my_deck_left == 0 else 0.0
+    global_out[off + 6] = 1.0 if opp_deck_left == 0 else 0.0
+    global_out[off + 7] = _effective_hq_hp(state, me) / HQ_MAX_HP
+    global_out[off + 8] = _effective_hq_hp(state, opp) / HQ_MAX_HP
+    global_out[off + 9] = float(me_hlen - opp_hlen) / float(defs.HAND_SIZE)
+    b_init = int(state[defs.META_BATTLE_INIT])
+    global_out[off + 10] = float(b_init + 1) / float(defs.MAX_INITIATIVE + 1) if b_init >= 0 else 0.0
+    off += 11
+    my_army = int(state[defs.META_ARMY_P1]) if me == defs.OWNER_P1 else int(state[defs.META_ARMY_P2])
+    opp_army = int(state[defs.META_ARMY_P2]) if me == defs.OWNER_P1 else int(state[defs.META_ARMY_P1])
+    if 0 <= my_army < defs.N_ARMIES:
+        global_out[off + my_army] = 1.0
+    off += defs.N_ARMIES
+    if 0 <= opp_army < defs.N_ARMIES:
+        global_out[off + opp_army] = 1.0
+    off += defs.N_ARMIES
+    global_out[off + 0] = 1.0 if has_recon[me] != 0 else 0.0
+    global_out[off + 1] = 1.0 if has_recon[opp] != 0 else 0.0
+
+    # Reuse already-computed board modifiers for v4 tactical planes (no double compute_board_modifiers!)
+    _compute_v4_tactical_features(
+        state, cells, me, opp,
+        is_netted, buff_m, buff_r, buff_i, extra_act, mod_own,
+        board_tac_out, global_tac_out,
+    )
+
+
+@njit(cache=True, nogil=True)
+def _encode_states_v4_serial(
+    states,
+    board_out,
+    my_hand_out,
+    my_hand_mask_out,
+    opp_hand_out,
+    opp_hand_mask_out,
+    deck_stats_out,
+    global_out,
+    board_tac_out,
+    global_tac_out,
+):
+    n = states.shape[0]
+    for i in range(n):
+        encode_single_state_v4(
+            states[i],
+            board_out[i],
+            my_hand_out[i],
+            my_hand_mask_out[i],
+            opp_hand_out[i],
+            opp_hand_mask_out[i],
+            deck_stats_out[i],
+            global_out[i],
+            board_tac_out[i],
+            global_tac_out[i],
+        )
+
+
+@njit(cache=True, nogil=True, parallel=True)
+def _encode_states_v4_into(
+    states,
+    board_out,
+    my_hand_out,
+    my_hand_mask_out,
+    opp_hand_out,
+    opp_hand_mask_out,
+    deck_stats_out,
+    global_out,
+    board_tac_out,
+    global_tac_out,
+):
+    n = states.shape[0]
+    for i in prange(n):
+        encode_single_state_v4(
+            states[i],
+            board_out[i],
+            my_hand_out[i],
+            my_hand_mask_out[i],
+            opp_hand_out[i],
+            opp_hand_mask_out[i],
+            deck_stats_out[i],
+            global_out[i],
+            board_tac_out[i],
+            global_tac_out[i],
+        )
+
+
+@njit(cache=True, nogil=True)
 def _encode_states_serial(
     states,
     board_out,
@@ -670,7 +1204,7 @@ def _encode_states_into(
         )
 
 
-def encode_states(states_batch: np.ndarray) -> EncodedBatch:
+def encode_states(states_batch: np.ndarray, include_v4: bool = False) -> EncodedBatch:
     arr = np.asarray(states_batch, dtype=np.int8)
     if arr.ndim == 1:
         arr = arr[None, :]
@@ -683,6 +1217,33 @@ def encode_states(states_batch: np.ndarray) -> EncodedBatch:
     opp_hand_mask_out = np.empty((n, defs.HAND_SIZE), dtype=np.bool_)
     deck_stats_out = np.empty((n, 2, N_DECK_TYPES, DECK_STAT_DIM), dtype=np.float32)
     global_out = np.empty((n, GLOBAL_FEAT_DIM), dtype=np.float32)
+
+    if include_v4:
+        board_tac_out = np.empty((n, defs.N_CELLS, BOARD_TACTICAL_DIM), dtype=np.float32)
+        global_tac_out = np.empty((n, GLOBAL_TACTICAL_DIM), dtype=np.float32)
+        if n < 32:
+            _encode_states_v4_serial(
+                arr, board_out, my_hand_out, my_hand_mask_out,
+                opp_hand_out, opp_hand_mask_out, deck_stats_out, global_out,
+                board_tac_out, global_tac_out,
+            )
+        else:
+            _encode_states_v4_into(
+                arr, board_out, my_hand_out, my_hand_mask_out,
+                opp_hand_out, opp_hand_mask_out, deck_stats_out, global_out,
+                board_tac_out, global_tac_out,
+            )
+        return EncodedBatch(
+            board_feats=board_out,
+            my_hand_feats=my_hand_out,
+            my_hand_mask=my_hand_mask_out,
+            opp_hand_feats=opp_hand_out,
+            opp_hand_mask=opp_hand_mask_out,
+            deck_stats=deck_stats_out,
+            global_feats=global_out,
+            board_tactical=board_tac_out,
+            global_tactical=global_tac_out,
+        )
 
     if n < 32:
         _encode_states_serial(

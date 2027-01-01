@@ -303,7 +303,7 @@ class HexHybridFullBlock(nn.Module):
 # CUDA Graph inference runner for fixed batch buckets
 # --------------------------------------------------------------------------- #
 class _CUDAGraphBucket:
-    __slots__ = ("batch_size", "graph", "in_bufs", "out_pol", "out_wdl", "out_hq")
+    __slots__ = ("batch_size", "use_v4", "graph", "in_bufs", "out_pol", "out_wdl", "out_hq")
 
     def __init__(
         self,
@@ -313,7 +313,8 @@ class _CUDAGraphBucket:
         amp_dtype: torch.dtype,
     ):
         self.batch_size = batch_size
-        self.in_bufs = (
+        self.use_v4 = model.arch_version >= 4
+        base_bufs = (
             torch.zeros((batch_size, defs.N_CELLS, encode_full.TILE_FEAT_DIM), dtype=torch.float32, device=device),
             torch.zeros((batch_size, defs.HAND_SIZE, encode_full.TILE_FEAT_DIM), dtype=torch.float32, device=device),
             torch.ones((batch_size, defs.HAND_SIZE), dtype=torch.bool, device=device),
@@ -322,6 +323,13 @@ class _CUDAGraphBucket:
             torch.zeros((batch_size, 2, encode_full.N_DECK_TYPES, encode_full.DECK_STAT_DIM), dtype=torch.float32, device=device),
             torch.zeros((batch_size, encode_full.GLOBAL_FEAT_DIM), dtype=torch.float32, device=device),
         )
+        if self.use_v4:
+            self.in_bufs = base_bufs + (
+                torch.zeros((batch_size, defs.N_CELLS, encode_full.BOARD_TACTICAL_DIM), dtype=torch.float32, device=device),
+                torch.zeros((batch_size, encode_full.GLOBAL_TACTICAL_DIM), dtype=torch.float32, device=device),
+            )
+        else:
+            self.in_bufs = base_bufs
 
         # Warmup on side stream before CUDA Graph capture
         s = torch.cuda.Stream(device=device)
@@ -348,6 +356,10 @@ class _CUDAGraphBucket:
             encoded.deck_stats,
             encoded.global_feats,
         )
+        if self.use_v4:
+            if encoded.board_tactical is None or encoded.global_tactical is None:
+                raise ValueError("v4 CUDA Graph bucket requires encoded.board_tactical and encoded.global_tactical")
+            arrays = arrays + (encoded.board_tactical, encoded.global_tactical)
         for buf, arr in zip(self.in_bufs, arrays):
             buf[:n].copy_(torch.from_numpy(arr), non_blocking=True)
         self.graph.replay()
@@ -433,6 +445,7 @@ class HexHybridNet(nn.Module):
         self.arch_version = int(arch_version)
         is_v2 = self.arch_version >= 2
         is_v3 = self.arch_version >= 3
+        is_v4 = self.arch_version >= 4
         self._cuda_graphs: dict[int, _CUDAGraphBucket] = {}
         self._cuda_graph_buckets: tuple[int, ...] = ()
 
@@ -462,6 +475,22 @@ class HexHybridNet(nn.Module):
             nn.GELU(),
             nn.Linear(d_model, d_model),
         )
+        if is_v4:
+            # v4 Pillar #4: Empty-hex tactical force-fields + exact fast_battle input planes
+            self.board_tactical_embedding: nn.Module | None = nn.Sequential(
+                nn.Linear(encode_full.BOARD_TACTICAL_DIM, d_model),
+                nn.LayerNorm(d_model),
+                nn.GELU(),
+                nn.Linear(d_model, d_model),
+            )
+            self.global_tactical_embedding: nn.Module | None = nn.Sequential(
+                nn.Linear(encode_full.GLOBAL_TACTICAL_DIM, d_model),
+                nn.GELU(),
+                nn.Linear(d_model, d_model),
+            )
+        else:
+            self.board_tactical_embedding = None
+            self.global_tactical_embedding = None
         self.deck_encoder = DeckSetEncoder(d_model=d_model, dropout=dropout)
 
         self.layers = nn.ModuleList(
@@ -563,16 +592,20 @@ class HexHybridNet(nn.Module):
             self.wdl_head = nn.Linear(d_model, 3)
             self.hq_hp_head = nn.Linear(d_model, 2)
 
-        # --- v3 Training-Only Auxiliary Heads (0.0% inference / CUDA Graph cost) ---
+        # --- v3/v4 Training-Only Auxiliary Heads (0.0% inference / CUDA Graph cost) ---
         if is_v3:
             d_val_aux = min(d_model, 128)
-            # E1: Battle-Outcome Aux (per-hex immediate battle survival + battle HQ dmg)
-            self.battle_surv_head = nn.Sequential(
-                nn.Linear(d_model, d_model // 2),
-                nn.GELU(),
-                nn.Linear(d_model // 2, 1),
-            )
-            self.battle_hq_head = nn.Linear(d_val_aux, 2)
+            if not is_v4:
+                # v3 E1: Battle-Outcome Aux (in v4, exact fast_battle is already an input plane!)
+                self.battle_surv_head = nn.Sequential(
+                    nn.Linear(d_model, d_model // 2),
+                    nn.GELU(),
+                    nn.Linear(d_model // 2, 1),
+                )
+                self.battle_hq_head = nn.Linear(d_val_aux, 2)
+            else:
+                self.battle_surv_head = None
+                self.battle_hq_head = None
             # E4: KataGo Short-Term Value Aux (+8 step lookahead value)
             self.st_val_head = nn.Sequential(
                 nn.Dropout(value_dropout),
@@ -628,13 +661,26 @@ class HexHybridNet(nn.Module):
         opp_hand_mask: torch.Tensor,
         deck_stats: torch.Tensor,
         global_feats: torch.Tensor,
+        board_tactical: torch.Tensor | None = None,
+        global_tactical: torch.Tensor | None = None,
         compute_aux: bool = False,
     ) -> HexHybridTrainOutput:
         bsz = board_feats.shape[0]
         device = board_feats.device
 
-        g_tok = self.global_embedding(global_feats).unsqueeze(1)
+        g_emb = self.global_embedding(global_feats)
+        if self.global_tactical_embedding is not None:
+            if global_tactical is None:
+                raise ValueError("HexHybridNet arch_version >= 4 requires global_tactical tensor")
+            g_emb = g_emb + self.global_tactical_embedding(global_tactical)
+        g_tok = g_emb.unsqueeze(1)
+
         b_tok = self.tile_embedding(board_feats)
+        if self.board_tactical_embedding is not None:
+            if board_tactical is None:
+                raise ValueError("HexHybridNet arch_version >= 4 requires board_tactical tensor")
+            b_tok = b_tok + self.board_tactical_embedding(board_tactical)
+
         mh_tok = self.tile_embedding(my_hand_feats) * my_hand_mask.unsqueeze(-1).to(b_tok.dtype)
         oh_tok = self.tile_embedding(opp_hand_feats) * opp_hand_mask.unsqueeze(-1).to(b_tok.dtype)
         d_tok = self.deck_encoder(deck_stats, self.tile_embedding)
@@ -720,13 +766,17 @@ class HexHybridNet(nn.Module):
 
         b_surv = b_hq = st_v = opp_c = None
         if compute_aux and self.arch_version >= 3:
-            b_surv = self.battle_surv_head(h_cells).squeeze(-1)
-            b_hq = self.battle_hq_head(v_feat)
-            st_v = torch.tanh(self.st_val_head(v_feat).squeeze(-1))
-            opp_c = torch.cat(
-                (self.opp_cell_head(h_cells).squeeze(-1), self.opp_global_head(h_global)),
-                dim=-1,
-            )
+            if self.battle_surv_head is not None:
+                b_surv = self.battle_surv_head(h_cells).squeeze(-1)
+            if self.battle_hq_head is not None:
+                b_hq = self.battle_hq_head(v_feat)
+            if self.st_val_head is not None:
+                st_v = torch.tanh(self.st_val_head(v_feat).squeeze(-1))
+            if self.opp_cell_head is not None and self.opp_global_head is not None:
+                opp_c = torch.cat(
+                    (self.opp_cell_head(h_cells).squeeze(-1), self.opp_global_head(h_global)),
+                    dim=-1,
+                )
 
         return HexHybridTrainOutput(
             policy_logits=policy_logits,
@@ -747,11 +797,15 @@ class HexHybridNet(nn.Module):
         opp_hand_mask: torch.Tensor,
         deck_stats: torch.Tensor,
         global_feats: torch.Tensor,
+        board_tactical: torch.Tensor | None = None,
+        global_tactical: torch.Tensor | None = None,
     ) -> HexHybridOutput:
-        # Pure inference / CUDA Graph path: skips v3 aux heads completely (0.0% overhead!)
+        # Pure inference / CUDA Graph path: skips v3/v4 aux heads completely (0.0% overhead!)
         out = self._forward_core(
             board_feats, my_hand_feats, my_hand_mask,
             opp_hand_feats, opp_hand_mask, deck_stats, global_feats,
+            board_tactical=board_tactical,
+            global_tactical=global_tactical,
             compute_aux=False,
         )
         return HexHybridOutput(
@@ -761,6 +815,16 @@ class HexHybridNet(nn.Module):
         )
 
     def forward_train_encoded(self, batch: encode_full.EncodedBatch, device: torch.device) -> HexHybridTrainOutput:
+        bt = (
+            torch.from_numpy(batch.board_tactical).to(device, non_blocking=True)
+            if (self.arch_version >= 4 and batch.board_tactical is not None)
+            else None
+        )
+        gt = (
+            torch.from_numpy(batch.global_tactical).to(device, non_blocking=True)
+            if (self.arch_version >= 4 and batch.global_tactical is not None)
+            else None
+        )
         return self._forward_core(
             board_feats=torch.from_numpy(batch.board_feats).to(device, non_blocking=True),
             my_hand_feats=torch.from_numpy(batch.my_hand_feats).to(device, non_blocking=True),
@@ -769,10 +833,22 @@ class HexHybridNet(nn.Module):
             opp_hand_mask=torch.from_numpy(batch.opp_hand_mask).to(device, non_blocking=True),
             deck_stats=torch.from_numpy(batch.deck_stats).to(device, non_blocking=True),
             global_feats=torch.from_numpy(batch.global_feats).to(device, non_blocking=True),
+            board_tactical=bt,
+            global_tactical=gt,
             compute_aux=(self.arch_version >= 3),
         )
 
     def forward_encoded(self, batch: encode_full.EncodedBatch, device: torch.device) -> HexHybridOutput:
+        bt = (
+            torch.from_numpy(batch.board_tactical).to(device, non_blocking=True)
+            if (self.arch_version >= 4 and batch.board_tactical is not None)
+            else None
+        )
+        gt = (
+            torch.from_numpy(batch.global_tactical).to(device, non_blocking=True)
+            if (self.arch_version >= 4 and batch.global_tactical is not None)
+            else None
+        )
         return self(
             board_feats=torch.from_numpy(batch.board_feats).to(device, non_blocking=True),
             my_hand_feats=torch.from_numpy(batch.my_hand_feats).to(device, non_blocking=True),
@@ -781,6 +857,8 @@ class HexHybridNet(nn.Module):
             opp_hand_mask=torch.from_numpy(batch.opp_hand_mask).to(device, non_blocking=True),
             deck_stats=torch.from_numpy(batch.deck_stats).to(device, non_blocking=True),
             global_feats=torch.from_numpy(batch.global_feats).to(device, non_blocking=True),
+            board_tactical=bt,
+            global_tactical=gt,
         )
 
     @staticmethod
@@ -839,11 +917,11 @@ class HexHybridNet(nn.Module):
     ) -> tuple[np.ndarray, np.ndarray]:
         """
         Fast MCTS inference path (uses CUDA Graphs when enabled; single D2H sync).
-        Returns `(policy_logits[N, 349], mcts_values[N])`.
+        Returns `(policy_logits[N, 482], mcts_values[N])`.
         """
         self.eval()
         dev = device or next(self.parameters()).device
-        encoded = encode_full.encode_states(states_np)
+        encoded = encode_full.encode_states(states_np, include_v4=(self.arch_version >= 4))
         pol_t, wdl_t, hq_t = self._run_eval_encoded(encoded, dev, use_amp=use_amp)
         val_t = self._mcts_value_from_tensors(wdl_t, hq_t, score_weight=score_weight)
         # Pack into one contiguous tensor for a single D2H sync!
@@ -861,7 +939,7 @@ class HexHybridNet(nn.Module):
         """Full inspection inference: `(policy_logits, mcts_values, wdl_probs, hq_hp)`."""
         self.eval()
         dev = device or next(self.parameters()).device
-        encoded = encode_full.encode_states(states_np)
+        encoded = encode_full.encode_states(states_np, include_v4=(self.arch_version >= 4))
         pol_t, wdl_t, hq_t = self._run_eval_encoded(encoded, dev, use_amp=use_amp)
         wdl_p = F.softmax(wdl_t, dim=-1)
         val_t = self._mcts_value_from_tensors(wdl_t, hq_t, score_weight=score_weight)

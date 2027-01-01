@@ -76,7 +76,8 @@ def test_canonical_player_symmetry():
     e1 = encode_full.encode_states(s1)
     e2 = encode_full.encode_states(s2)
     for f1, f2 in zip(e1, e2):
-        np.testing.assert_allclose(f1, f2, atol=1e-6)
+        if f1 is not None and f2 is not None:
+            np.testing.assert_allclose(f1, f2, atol=1e-6)
 
 
 def test_hand_equivariance_and_deck_invariance():

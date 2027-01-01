@@ -59,6 +59,17 @@ def compute_tiles_sha256() -> str:
     return h.hexdigest()[:16]
 
 
+def infer_arch_version(sd: dict[str, Any]) -> int:
+    """Infer HexHybridNet `arch_version` (1..4) from state_dict keys."""
+    if "board_tactical_embedding.0.weight" in sd:
+        return 4
+    if "battle_surv_head.0.weight" in sd:
+        return 3
+    if "tile_embedding.0.weight" in sd:
+        return 2
+    return 1
+
+
 def engine_metadata() -> dict[str, Any]:
     """Metadata dict embedded inside every newly saved HexHybridNet checkpoint."""
     return {
@@ -67,6 +78,8 @@ def engine_metadata() -> dict[str, Any]:
         "state_len": int(defs.STATE_LEN),
         "tile_feat_dim": int(encode_full.TILE_FEAT_DIM),
         "global_feat_dim": int(encode_full.GLOBAL_FEAT_DIM),
+        "board_tactical_dim": int(encode_full.BOARD_TACTICAL_DIM),
+        "global_tactical_dim": int(encode_full.GLOBAL_TACTICAL_DIM),
         "policy_size": int(encode_full.POLICY_SIZE),
         "n_deck_types": int(encode_full.N_DECK_TYPES),
         "n_armies": int(defs.N_ARMIES),
@@ -91,8 +104,8 @@ class CheckpointReport:
         if not self.compatible:
             return f"NIEZGODNY: {'; '.join(self.errors)}"
         base = (
-            f"ZGODNY (iter={self.iteration}, params={self.n_params:,}, "
-            f"d={self.model_config.get('d_model', 96)}, L={self.model_config.get('num_layers', 4)})"
+            f"ZGODNY (v{self.model_config.get('arch_version', '?')}, iter={self.iteration}, "
+            f"params={self.n_params:,}, d={self.model_config.get('d_model', 96)}, L={self.model_config.get('num_layers', 4)})"
         )
         if self.warnings:
             return f"{base} [UWAGA: {'; '.join(self.warnings)}]"
@@ -152,7 +165,7 @@ def inspect_checkpoint(path: str | Path) -> CheckpointReport:
         warnings.append("brak engine_meta (starszy format checkpointu)")
 
     # 2. Direct tensor-shape inspection (catches legacy checkpoints even without engine_meta)
-    inferred_arch = 3 if "battle_surv_head.0.weight" in sd else (2 if "tile_embedding.0.weight" in sd else 1)
+    inferred_arch = infer_arch_version(sd)
     arch_ver = int(cfg.get("arch_version", inferred_arch))
     w_tile = sd.get("tile_embedding.0.weight") if arch_ver >= 2 else sd.get("tile_embedding.weight")
     if w_tile is None:
@@ -169,6 +182,22 @@ def inspect_checkpoint(path: str | Path) -> CheckpointReport:
         errors.append(
             f"GLOBAL_FEAT_DIM w wagach={int(w_glob.shape[1])} != silnik={cur['global_feat_dim']}"
         )
+
+    if arch_ver >= 4:
+        w_bt = sd.get("board_tactical_embedding.0.weight")
+        if w_bt is None:
+            errors.append("brak wagi 'board_tactical_embedding.0.weight' dla arch_version >= 4")
+        elif int(w_bt.shape[1]) != cur["board_tactical_dim"]:
+            errors.append(
+                f"BOARD_TACTICAL_DIM w wagach={int(w_bt.shape[1])} != silnik={cur['board_tactical_dim']}"
+            )
+        w_gt = sd.get("global_tactical_embedding.0.weight")
+        if w_gt is None:
+            errors.append("brak wagi 'global_tactical_embedding.0.weight' dla arch_version >= 4")
+        elif int(w_gt.shape[1]) != cur["global_tactical_dim"]:
+            errors.append(
+                f"GLOBAL_TACTICAL_DIM w wagach={int(w_gt.shape[1])} != silnik={cur['global_tactical_dim']}"
+            )
 
     has_move = ("move_rot_head.0.weight" in sd) if arch_ver >= 2 else ("move_head.0.weight" in sd)
     if "cell_head.0.weight" not in sd or not has_move:

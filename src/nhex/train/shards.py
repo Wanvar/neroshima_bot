@@ -102,6 +102,7 @@ def save_shard(
     short_term_v: np.ndarray | None = None,
     opp_next_act: np.ndarray | None = None,
     opp_next_valid: np.ndarray | None = None,
+    td_returns: np.ndarray | None = None,
 ) -> Path:
     """Atomically write one compressed self-play iteration shard (v1 + optional v3 aux)."""
     root = Path(shards_dir)
@@ -139,6 +140,8 @@ def save_shard(
         payload["opp_next_act"] = np.asarray(opp_next_act, dtype=np.int16)
     if opp_next_valid is not None:
         payload["opp_next_valid"] = np.asarray(opp_next_valid, dtype=np.uint8)
+    if td_returns is not None:
+        payload["td_returns"] = np.asarray(td_returns, dtype=np.float16)
 
     np.savez_compressed(tmp_path, **payload)
     tmp_path.replace(out_path)
@@ -193,6 +196,7 @@ def load_shard(
         short_term_v = np.asarray(data["short_term_v"], dtype=np.float32) if has_st else None
         opp_next_act = np.asarray(data["opp_next_act"], dtype=np.int16) if "opp_next_act" in data.files else None
         opp_next_valid = np.asarray(data["opp_next_valid"], dtype=np.uint8) if "opp_next_valid" in data.files else None
+        td_returns = np.asarray(data["td_returns"], dtype=np.float32) if "td_returns" in data.files else None
 
     n = len(states)
     policies = np.zeros((n, encode_full.POLICY_SIZE), dtype=np.float32)
@@ -210,6 +214,8 @@ def load_shard(
     if opp_next_act is None or opp_next_valid is None:
         opp_next_act = np.full(n, -1, dtype=np.int16)
         opp_next_valid = np.zeros(n, dtype=np.uint8)
+    if td_returns is None:
+        td_returns = np.where(wdl == 0, 1.0, np.where(wdl == 2, -1.0, 0.0)).astype(np.float32)
 
     arrays = {
         "states": states,
@@ -220,6 +226,7 @@ def load_shard(
         "short_term_v": short_term_v,
         "opp_next_act": opp_next_act,
         "opp_next_valid": opp_next_valid,
+        "td_returns": td_returns,
     }
     return arrays, meta, warnings
 
@@ -270,7 +277,7 @@ def load_shards_concat(
 
     out = {
         k: np.concatenate([c[k] for c in chosen_chunks], axis=0)
-        for k in ("states", "policies", "wdl", "hq_hp", "policy_mask", "short_term_v", "opp_next_act", "opp_next_valid")
+        for k in ("states", "policies", "wdl", "hq_hp", "policy_mask", "short_term_v", "opp_next_act", "opp_next_valid", "td_returns")
     }
     if max_samples_tail is not None and len(out["states"]) > max_samples_tail:
         cut = len(out["states"]) - max_samples_tail

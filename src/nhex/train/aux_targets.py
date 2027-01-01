@@ -186,6 +186,40 @@ def compute_game_st_and_opp(
     return st_v, opp_act, opp_valid
 
 
+def compute_game_td_returns(
+    game_players: list[int],
+    game_root_vals: list[float],
+    winner: int,
+    td_lambda: float = 0.92,
+) -> np.ndarray:
+    """
+    Backward O(T) TD(lambda) return G_t^{(lambda)} in [-1, 1] from each step's
+    acting player perspective, anchored at the true terminal outcome z at T-1.
+    """
+    n = len(game_players)
+    out = np.zeros(n, dtype=np.float32)
+    if n == 0:
+        return out
+
+    lam = float(np.clip(td_lambda, 0.0, 1.0))
+    p_last = game_players[n - 1]
+    if winner == defs.WINNER_DRAW:
+        g_next = 0.0
+    elif winner == p_last:
+        g_next = 1.0
+    else:
+        g_next = -1.0
+    out[n - 1] = g_next
+
+    for i in range(n - 2, -1, -1):
+        sgn = 1.0 if game_players[i + 1] == game_players[i] else -1.0
+        v_next = float(np.clip(game_root_vals[i + 1], -1.0, 1.0)) * sgn
+        g_cur = float(np.clip((1.0 - lam) * v_next + lam * (g_next * sgn), -1.0, 1.0))
+        out[i] = g_cur
+        g_next = g_cur
+    return out
+
+
 @njit(cache=True, nogil=True, parallel=True)
 def _augment_batch_c6_aux_jit(
     states,

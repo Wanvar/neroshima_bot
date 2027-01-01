@@ -45,6 +45,7 @@ from .aux_targets import (
     augment_batch_c6_with_aux,
     compute_battle_aux_batch,
     compute_game_st_and_opp,
+    compute_game_td_returns,
 )
 from .shards import katago_window_size, load_shards_concat, save_shard
 
@@ -77,6 +78,7 @@ class ReplayBuffer:
         self.battle_surv = np.zeros((capacity, defs.N_CELLS), dtype=np.uint8)
         self.battle_hq_dmg = np.zeros((capacity, 2), dtype=np.float32)
         self.short_term_v = np.zeros(capacity, dtype=np.float32)
+        self.td_returns = np.zeros(capacity, dtype=np.float32)
         self.opp_next_act = np.full(capacity, -1, dtype=np.int16)
         self.opp_next_valid = np.zeros(capacity, dtype=np.uint8)
         self.size = 0
@@ -108,6 +110,7 @@ class ReplayBuffer:
         game_root_vals: list[float] | None = None,
         game_action_idxs: list[int] | None = None,
         zero_opp_next: bool = False,
+        td_lambda: float = 0.92,
     ) -> int:
         n = len(game_states)
         if n == 0:
@@ -120,10 +123,17 @@ class ReplayBuffer:
             st_v_arr, opp_act_arr, opp_val_arr = compute_game_st_and_opp(
                 game_states, game_players, game_root_vals, game_action_idxs, winner, horizon=8
             )
+            td_ret_arr = compute_game_td_returns(
+                game_players, game_root_vals, winner, td_lambda=td_lambda
+            )
             if zero_opp_next:
                 opp_val_arr[:] = 0
         else:
             st_v_arr = np.zeros(n, dtype=np.float32)
+            td_ret_arr = np.array(
+                [0.0 if winner == defs.WINNER_DRAW else (1.0 if winner == p else -1.0) for p in game_players],
+                dtype=np.float32,
+            )
             opp_act_arr = np.full(n, -1, dtype=np.int16)
             opp_val_arr = np.zeros(n, dtype=np.uint8)
 
@@ -152,6 +162,7 @@ class ReplayBuffer:
             self.battle_surv[idx] = surv_arr[i]
             self.battle_hq_dmg[idx] = bhq_arr[i]
             self.short_term_v[idx] = st_v_arr[i]
+            self.td_returns[idx] = td_ret_arr[i]
             self.opp_next_act[idx] = opp_act_arr[i]
             self.opp_next_valid[idx] = opp_val_arr[i]
 
@@ -172,6 +183,7 @@ class ReplayBuffer:
         short_term_v: np.ndarray | None = None,
         opp_next_act: np.ndarray | None = None,
         opp_next_valid: np.ndarray | None = None,
+        td_returns: np.ndarray | None = None,
     ) -> int:
         """Bulk-append chronological arrays into the FIFO ring buffer."""
         n = int(len(states))
@@ -192,6 +204,8 @@ class ReplayBuffer:
                 opp_next_act = opp_next_act[cut:]
             if opp_next_valid is not None:
                 opp_next_valid = opp_next_valid[cut:]
+            if td_returns is not None:
+                td_returns = td_returns[cut:]
             n = self.capacity
 
         if legal_masks is None:
@@ -199,6 +213,8 @@ class ReplayBuffer:
         occ_arr, surv_arr, bhq_arr = compute_battle_aux_batch(states)
         if short_term_v is None:
             short_term_v = np.where(wdl == 0, 1.0, np.where(wdl == 2, -1.0, 0.0)).astype(np.float32)
+        if td_returns is None:
+            td_returns = np.where(wdl == 0, 1.0, np.where(wdl == 2, -1.0, 0.0)).astype(np.float32)
         if opp_next_act is None or opp_next_valid is None:
             opp_next_act = np.full(n, -1, dtype=np.int16)
             opp_next_valid = np.zeros(n, dtype=np.uint8)
@@ -215,6 +231,7 @@ class ReplayBuffer:
         self.battle_surv[c0: c0 + first] = surv_arr[:first]
         self.battle_hq_dmg[c0: c0 + first] = bhq_arr[:first]
         self.short_term_v[c0: c0 + first] = short_term_v[:first]
+        self.td_returns[c0: c0 + first] = td_returns[:first]
         self.opp_next_act[c0: c0 + first] = opp_next_act[:first]
         self.opp_next_valid[c0: c0 + first] = opp_next_valid[:first]
 
@@ -230,6 +247,7 @@ class ReplayBuffer:
             self.battle_surv[:rem] = surv_arr[first:]
             self.battle_hq_dmg[:rem] = bhq_arr[first:]
             self.short_term_v[:rem] = short_term_v[first:]
+            self.td_returns[:rem] = td_returns[first:]
             self.opp_next_act[:rem] = opp_next_act[first:]
             self.opp_next_valid[:rem] = opp_next_valid[first:]
 
@@ -248,6 +266,7 @@ class ReplayBuffer:
                 "hq_hp": np.empty((0, 2), dtype=np.float32),
                 "policy_mask": np.empty(0, dtype=np.float32),
                 "short_term_v": np.empty(0, dtype=np.float32),
+                "td_returns": np.empty(0, dtype=np.float32),
                 "opp_next_act": np.empty(0, dtype=np.int16),
                 "opp_next_valid": np.empty(0, dtype=np.uint8),
             }
@@ -261,6 +280,7 @@ class ReplayBuffer:
                 "hq_hp": self.hq_hp[sl].copy(),
                 "policy_mask": self.policy_mask[sl].copy(),
                 "short_term_v": self.short_term_v[sl].copy(),
+                "td_returns": self.td_returns[sl].copy(),
                 "opp_next_act": self.opp_next_act[sl].copy(),
                 "opp_next_valid": self.opp_next_valid[sl].copy(),
             }
@@ -273,6 +293,7 @@ class ReplayBuffer:
             "hq_hp": np.concatenate((self.hq_hp[start:], self.hq_hp[:second]), axis=0),
             "policy_mask": np.concatenate((self.policy_mask[start:], self.policy_mask[:second]), axis=0),
             "short_term_v": np.concatenate((self.short_term_v[start:], self.short_term_v[:second]), axis=0),
+            "td_returns": np.concatenate((self.td_returns[start:], self.td_returns[:second]), axis=0),
             "opp_next_act": np.concatenate((self.opp_next_act[start:], self.opp_next_act[:second]), axis=0),
             "opp_next_valid": np.concatenate((self.opp_next_valid[start:], self.opp_next_valid[:second]), axis=0),
         }
@@ -364,6 +385,7 @@ class ReplayBuffer:
             short_term_v=arrs.get("short_term_v"),
             opp_next_act=arrs.get("opp_next_act"),
             opp_next_valid=arrs.get("opp_next_valid"),
+            td_returns=arrs.get("td_returns"),
         )
         self.total_added = int(total_added) if (total_added is not None and total_added >= self.size) else self.size
         return summary, warns
@@ -382,6 +404,7 @@ def generate_selfplay_games(
     hist_model: HexHybridNet | None = None,
     hist_prob: float = 0.0,
     hist_cfg: GumbelConfig | None = None,
+    td_lambda: float = 0.92,
 ) -> dict[str, float]:
     """
     Run `n_games` parallel GPU-batched Gumbel AlphaZero self-play games with:
@@ -537,6 +560,7 @@ def generate_selfplay_games(
                         game_root_vals=slot_hist_rv[slot],
                         game_action_idxs=slot_hist_act[slot],
                         zero_opp_next=is_hist_game,
+                        td_lambda=td_lambda,
                     )
                     if is_hist_game:
                         hist_games += 1
@@ -620,6 +644,7 @@ def train_on_buffer(
     recency_power: float = 0.75,
     value_weight: float = 0.75,
     wdl_label_smoothing: float = 0.05,
+    wdl_q_ratio: float = 0.0,
     battle_aux_weight: float = 0.10,
     st_val_weight: float = 0.20,
     opp_aux_weight: float = 0.15,
@@ -646,7 +671,22 @@ def train_on_buffer(
 
         encoded = encode_full.encode_states(states_b, include_v4=(model.arch_version >= 4))
         target_pol = torch.from_numpy(pol_b).to(device, non_blocking=True)
-        target_wdl = torch.from_numpy(buffer.wdl[idx].astype(np.int64)).to(device, non_blocking=True)
+        wdl_idx_np = buffer.wdl[idx].astype(np.int64)
+        if wdl_q_ratio > 0.0:
+            # Blend terminal WDL (with label smoothing) and TD(lambda) search-bootstrapped WDL
+            qr = float(min(1.0, max(0.0, wdl_q_ratio)))
+            eps = float(wdl_label_smoothing)
+            y_z = np.full((len(idx), 3), eps / 3.0, dtype=np.float32)
+            y_z[np.arange(len(idx)), wdl_idx_np] += 1.0 - eps
+            g_td = np.clip(buffer.td_returns[idx], -1.0, 1.0).astype(np.float32)
+            d_base = 0.03 * (1.0 - np.abs(g_td))
+            y_td = np.empty((len(idx), 3), dtype=np.float32)
+            y_td[:, 0] = (1.0 - d_base) * 0.5 * (1.0 + g_td)
+            y_td[:, 1] = d_base
+            y_td[:, 2] = (1.0 - d_base) * 0.5 * (1.0 - g_td)
+            target_wdl = torch.from_numpy((1.0 - qr) * y_z + qr * y_td).to(device, non_blocking=True)
+        else:
+            target_wdl = torch.from_numpy(wdl_idx_np).to(device, non_blocking=True)
         target_hq = torch.from_numpy(buffer.hq_hp[idx]).to(device, non_blocking=True)
         legal_mask = torch.from_numpy(mask_b).to(device, non_blocking=True)
         pol_mask = torch.from_numpy(buffer.policy_mask[idx]).to(device, non_blocking=True)
@@ -909,6 +949,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--weight-decay", type=float, default=1e-4)
     p.add_argument("--value-weight", type=float, default=0.75, help="WDL value loss weight (reduces value overfit)")
     p.add_argument("--wdl-label-smoothing", type=float, default=0.05, help="WDL label smoothing (prevents overconfident |v|>0.9)")
+    p.add_argument("--wdl-q-ratio", type=float, default=0.0, help="TD(lambda) search-value bootstrap blend ratio in WDL target (0=pure terminal z, e.g. 0.25)")
+    p.add_argument("--td-lambda", type=float, default=0.92, help="TD(lambda) decay factor for bootstrapped WDL returns")
     p.add_argument("--battle-aux-weight", type=float, default=0.10, help="v3 E1 Battle-Outcome aux loss weight (0 to disable)")
     p.add_argument("--st-val-weight", type=float, default=0.20, help="v3 E4 Short-Term Value (+8) aux loss weight (0 to disable)")
     p.add_argument("--opp-aux-weight", type=float, default=0.15, help="v3 E5 Opponent Next-Cell aux loss weight (0 to disable)")
@@ -1242,7 +1284,7 @@ def main() -> None:
         log(
             f"Model: {n_params:,} params | cuda_graphs={not args.no_cuda_graphs and device.type == 'cuda'} | "
             f"C6_aug={not args.no_c6_aug} | ema_decay={args.ema_decay} | recency={args.recency_power} | "
-            f"val_w={args.value_weight} wdl_ls={args.wdl_label_smoothing} c_scale={full_cfg.c_scale}"
+            f"val_w={args.value_weight} wdl_ls={args.wdl_label_smoothing} q_ratio={args.wdl_q_ratio} td_lam={args.td_lambda} c_scale={full_cfg.c_scale}"
         )
         log(
             f"SelfPlay: iters={start_iter}..{args.iterations}, warmup={args.warmup_games}g, games/iter={args.games_per_iter}, "
@@ -1345,6 +1387,7 @@ def main() -> None:
                     fast_cfg=fast_cfg,
                     full_search_prob=args.full_search_prob,
                     seed=args.seed + 999,
+                    td_lambda=args.td_lambda,
                 )
                 w_shard_note = ""
                 if use_shards and int(w_stats["samples"]) > 0:
@@ -1361,6 +1404,7 @@ def main() -> None:
                         short_term_v=w_rec["short_term_v"],
                         opp_next_act=w_rec["opp_next_act"],
                         opp_next_valid=w_rec["opp_next_valid"],
+                        td_returns=w_rec["td_returns"],
                     )
                     w_shard_note = f" | shard={w_sp.name} ({w_sp.stat().st_size / 1e6:.2f}MB)"
                 log(
@@ -1407,6 +1451,7 @@ def main() -> None:
                 hist_model=chosen_hist_model,
                 hist_prob=args.hist_prob if chosen_hist_model is not None else 0.0,
                 hist_cfg=hist_cfg,
+                td_lambda=args.td_lambda,
             )
 
             shard_note = ""
@@ -1424,6 +1469,7 @@ def main() -> None:
                     short_term_v=it_rec["short_term_v"],
                     opp_next_act=it_rec["opp_next_act"],
                     opp_next_valid=it_rec["opp_next_valid"],
+                    td_returns=it_rec["td_returns"],
                 )
                 shard_note = f", sh={it_sp.stat().st_size / 1e6:.1f}M"
 
@@ -1452,6 +1498,7 @@ def main() -> None:
                 recency_power=args.recency_power,
                 value_weight=args.value_weight,
                 wdl_label_smoothing=args.wdl_label_smoothing,
+                wdl_q_ratio=args.wdl_q_ratio,
                 battle_aux_weight=args.battle_aux_weight,
                 st_val_weight=args.st_val_weight,
                 opp_aux_weight=args.opp_aux_weight,

@@ -124,6 +124,8 @@ def sync_phase_and_stage(state: np.ndarray) -> None:
     if hq1_on and hq2_on:
         if int(state[defs.META_PHASE]) == defs.PHASE_SETUP:
             state[defs.META_PHASE] = defs.PHASE_PLAY
+            if int(state[defs.META_TURN]) < 2:
+                state[defs.META_TURN] = 2
         if int(state[defs.META_PHASE]) == defs.PHASE_PLAY and (rem1 == 0 or rem2 == 0):
             state[defs.META_PHASE] = defs.PHASE_FINAL
             state[defs.META_FINAL_LEFT] = defs.FINAL_TURNS

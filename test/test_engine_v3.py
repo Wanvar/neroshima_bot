@@ -1349,6 +1349,77 @@ def test_15_sandbox_manual_draw_and_undo():
     print("[PASS] 15. Sandbox/Manual mode (35-tile conservation, verified AI manual draw, board/pile/HP editor & Undo)")
 
 
+def test_16_expecti_mcts_chance_nodes():
+    from src.nhex.bots.neural_bot import GumbelMCTSBot
+    from src.nhex.mcts import gumbel as gm
+    from src.nhex.models.hex_hybrid_net import HexHybridNet
+
+    # Build a Turn 4 state where ending turn triggers a genuine random draw for opponent
+    g = Game(seed=202, army_p1=defs.ARMY_HEGEMONY, army_p2=defs.ARMY_BORGO)
+    g.step(place_action(0, 9, 0))
+    g.step(place_action(0, 0, 0))
+    if g.stage == defs.STAGE_MULLIGAN:
+        g.step(end_action())
+    g.step(end_action())
+    if g.stage == defs.STAGE_MULLIGAN:
+        g.step(end_action())
+    g.step(end_action())
+    if g.stage == defs.STAGE_MULLIGAN:
+        g.step(end_action())
+    if g.stage == defs.STAGE_DISCARD:
+        g.step(discard_action(0))
+    assert g.stage == defs.STAGE_PLACE
+
+    # 1. Verify _stochastic_draw_info detects random draw on ACT_END
+    alive = np.empty(defs.N_CELLS, dtype=np.int8)
+    pb = np.empty((defs.N_CELLS, defs.CELL_BYTES), dtype=np.int8)
+    dl = np.empty((0, defs.LOG_COLS), dtype=np.int16)
+    ch = np.empty(defs.STATE_LEN, dtype=np.int8)
+    rules.apply_action(g.state, end_action(), ch, alive, pb, dl)
+    is_st, dp, tkey = gm._stochastic_draw_info(g.state, end_action(), ch)
+    assert is_st and dp == 3 - g.current_player and tkey[2] == 0
+
+    # 2. Verify CRN gives IDENTICAL opponent draw across sibling chance nodes
+    cfg = gm.GumbelConfig(use_chance_nodes=True, pw_c=1.2, pw_alpha=0.55, use_crn=True)
+    crn_tbl: dict = {}
+    rng = np.random.default_rng(99)
+    cn1 = gm._ChanceNode(g.state.copy(), end_action(), g.current_player, dp, tkey)
+    cn2 = gm._ChanceNode(g.state.copy(), end_action(), g.current_player, dp, tkey)
+    n1, _ = gm._sample_chance_outcome(cn1, crn_tbl, rng, cfg, alive, pb, dl)
+    n2, _ = gm._sample_chance_outcome(cn2, crn_tbl, rng, cfg, alive, pb, dl)
+    assert gm._hand_multiset_key(n1.state, dp) == gm._hand_multiset_key(n2.state, dp), "CRN sibling mismatch!"
+
+    # 3. Verify deduplication when all remaining undrawn tiles are identical
+    s_dup = g.state.copy()
+    opp_idx = dp - 1
+    off = defs.PILES_OFF + opp_idx * defs.PILE_LEN
+    ptr = int(s_dup[defs.PILE_PTR_OFF + opp_idx])
+    hl = int(s_dup[defs.HAND_LEN_OFF + opp_idx])
+    s_dup[off + ptr + hl : off + defs.PILE_LEN] = TILE_ID["bor_mutant"]
+    cn_dup = gm._ChanceNode(s_dup, end_action(), g.current_player, dp, (99, dp, 0))
+    for v_i in range(6):
+        cn_dup.visit_count = v_i
+        gm._sample_chance_outcome(cn_dup, {}, rng, cfg, alive, pb, dl)
+    assert len(cn_dup.outcomes) == 1, f"Expected deduplication to 1 outcome, got {len(cn_dup.outcomes)}"
+    assert cn_dup.outcome_weights[0] == cn_dup.samples_tried
+
+    # 4. End-to-end Expecti-MCTS vs Classic GumbelMCTS live validated Arena match
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    net = HexHybridNet(d_model=64, d_edge=24, nhead=4, num_layers=2, dim_feedforward=128, d_policy_pair=32, arch_version=4).to(dev).eval()
+    acts, pi, vals = gm.gumbel_search_batch(
+        g.state[None, :], net, dev, np.random.default_rng(7),
+        gm.GumbelConfig(num_simulations=32, max_considered_actions=8, use_chance_nodes=True),
+    )
+    assert g.check_action(acts[0]) is None
+    assert abs(float(pi[0].sum()) - 1.0) < 1e-4 and np.isfinite(vals[0])
+
+    b_exp = GumbelMCTSBot(net, dev, num_simulations=16, max_considered_actions=8, use_chance_nodes=True, name="Expecti16")
+    b_cls = GumbelMCTSBot(net, dev, num_simulations=16, max_considered_actions=8, use_chance_nodes=False, name="Classic16")
+    res = play_match_batched(b_exp, b_cls, n_games=4, seed=555, validate=True)
+    assert res.games == 4
+    print("[PASS] 16. Expecti-MCTS (Chance Nodes, Progressive Widening, CRN siblings, hand deduplication & Arena)")
+
+
 if __name__ == "__main__":
     test_1_armies_and_decks()
     test_2_nets_chains_and_mutual()
@@ -1365,4 +1436,5 @@ if __name__ == "__main__":
     test_13_six_nh30_rule_fixes_and_pentanomial()
     test_14_v4_tactical_planes_and_v3_compat()
     test_15_sandbox_manual_draw_and_undo()
+    test_16_expecti_mcts_chance_nodes()
     print("\nALL ENGINE V5 (ALL 4 BASE NEUROSHIMA HEX 3.0 ARMIES) TESTS PASSED!")

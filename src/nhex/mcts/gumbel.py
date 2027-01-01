@@ -41,6 +41,172 @@ class GumbelConfig:
     gumbel_late_turn: int = 12
     randomize_undrawn: bool = True
     target_eval_batch: int = 64
+    # Expecti-MCTS (Chance Nodes + Progressive Widening + Common Random Numbers)
+    use_chance_nodes: bool = False
+    pw_c: float = 1.2
+    pw_alpha: float = 0.55
+    use_crn: bool = True
+
+
+class _ChanceNode:
+    """
+    Stochastic draw node created at turn transitions / Mulligans where
+    `0 < k_drawn < undrawn_before`. Uses Progressive Widening, Common Random
+    Numbers (CRN) shared across sibling chance nodes at the same turn depth,
+    and sorted-hand deduplication with frequency-proportional visit balancing.
+    """
+    __slots__ = (
+        "parent_state",
+        "action",
+        "parent_player",
+        "draw_player",
+        "turn_key",
+        "visit_count",
+        "value_sum",
+        "samples_tried",
+        "outcomes",
+        "outcome_weights",
+        "outcome_visits",
+        "outcome_by_key",
+    )
+
+    def __init__(
+        self,
+        parent_state: np.ndarray,
+        action: np.ndarray,
+        parent_player: int,
+        draw_player: int,
+        turn_key: tuple[int, int, int],
+    ):
+        self.parent_state = parent_state
+        self.action = action
+        self.parent_player = parent_player
+        self.draw_player = draw_player
+        self.turn_key = turn_key
+        self.visit_count = 0
+        self.value_sum = 0.0
+        self.samples_tried = 0
+        self.outcomes: list[_Node] = []
+        self.outcome_weights: list[int] = []
+        self.outcome_visits: list[int] = []
+        self.outcome_by_key: dict[tuple[int, ...], int] = {}
+
+
+def _hand_multiset_key(state: np.ndarray, player: int) -> tuple[int, ...]:
+    p_idx = player - 1
+    off = defs.PILES_OFF + p_idx * defs.PILE_LEN
+    ptr = int(state[defs.PILE_PTR_OFF + p_idx])
+    hl = int(state[defs.HAND_LEN_OFF + p_idx])
+    return tuple(sorted(int(state[off + ptr + i]) for i in range(hl)))
+
+
+def _stochastic_draw_info(
+    parent_state: np.ndarray,
+    action: np.ndarray,
+    child_state: np.ndarray,
+) -> tuple[bool, int, tuple[int, int, int]]:
+    """
+    Detect whether `parent_state --action--> child_state` performed a genuinely
+    random draw (`0 < k_drawn < undrawn_before`).
+    Returns `(is_stochastic, draw_player, turn_key)`.
+    """
+    if child_state[defs.META_DONE] != 0:
+        return False, 0, (0, 0, 0)
+
+    is_mull = (
+        int(parent_state[defs.META_STAGE]) == defs.STAGE_MULLIGAN
+        and int(action[defs.ACT_KIND]) == defs.ACT_DISCARD
+    )
+    turn_changed = int(child_state[defs.META_TURN]) != int(parent_state[defs.META_TURN])
+
+    if is_mull:
+        dp = int(parent_state[defs.META_PLAYER])
+        p_idx = dp - 1
+        old_undrawn = defs.PILE_LEN - int(parent_state[defs.PILE_PTR_OFF + p_idx]) - int(parent_state[defs.HAND_LEN_OFF + p_idx])
+        k_drawn = int(child_state[defs.HAND_LEN_OFF + p_idx])
+        if 0 < k_drawn < old_undrawn:
+            return True, dp, (int(child_state[defs.META_TURN]), dp, 1)
+        return False, 0, (0, 0, 0)
+
+    if turn_changed:
+        dp = int(child_state[defs.META_PLAYER])
+        p_idx = dp - 1
+        old_hl = int(parent_state[defs.HAND_LEN_OFF + p_idx])
+        old_ptr = int(parent_state[defs.PILE_PTR_OFF + p_idx])
+        old_undrawn = defs.PILE_LEN - old_ptr - old_hl
+        k_drawn = int(child_state[defs.HAND_LEN_OFF + p_idx]) - old_hl
+        if 0 < k_drawn < old_undrawn:
+            return True, dp, (int(child_state[defs.META_TURN]), dp, 0)
+
+    return False, 0, (0, 0, 0)
+
+
+def _get_crn_seed(
+    crn_table: dict[tuple[int, int, int, int], int],
+    turn_key: tuple[int, int, int],
+    sample_idx: int,
+    rng: np.random.Generator,
+    use_crn: bool,
+) -> int:
+    if not use_crn:
+        return int(rng.integers(1, 2**31 - 1))
+    full_key = (turn_key[0], turn_key[1], turn_key[2], sample_idx)
+    sd = crn_table.get(full_key)
+    if sd is None:
+        sd = int(rng.integers(1, 2**31 - 1))
+        crn_table[full_key] = sd
+    return sd
+
+
+def _sample_chance_outcome(
+    cnode: _ChanceNode,
+    crn_table: dict[tuple[int, int, int, int], int],
+    rng: np.random.Generator,
+    cfg: GumbelConfig,
+    alive_buf: np.ndarray,
+    prebattle: np.ndarray,
+    dummy_log: np.ndarray,
+) -> tuple[_Node, int]:
+    """
+    Either widen `cnode` with a new CRN draw sample (deduplicated by sorted hand)
+    or select the least-visited existing outcome proportional to empirical weight.
+    """
+    next_n = cnode.visit_count + 1
+    target_k = max(1, int(cfg.pw_c * (next_n ** cfg.pw_alpha)))
+
+    if cnode.samples_tried < target_k or not cnode.outcomes:
+        j = cnode.samples_tried
+        cnode.samples_tried = j + 1
+        seed = _get_crn_seed(crn_table, cnode.turn_key, j, rng, cfg.use_crn)
+
+        tmp = cnode.parent_state.copy()
+        _randomize_both_undrawn(tmp, seed)
+        out_state = np.empty(defs.STATE_LEN, dtype=np.int8)
+        rules.apply_action(tmp, cnode.action, out_state, alive_buf, prebattle, dummy_log)
+
+        hkey = _hand_multiset_key(out_state, cnode.draw_player)
+        existing = cnode.outcome_by_key.get(hkey)
+        if existing is not None:
+            cnode.outcome_weights[existing] += 1
+            return cnode.outcomes[existing], existing
+
+        out_idx = len(cnode.outcomes)
+        child_node = _Node(out_state, cfg.score_weight)
+        cnode.outcomes.append(child_node)
+        cnode.outcome_weights.append(1)
+        cnode.outcome_visits.append(0)
+        cnode.outcome_by_key[hkey] = out_idx
+        return child_node, out_idx
+
+    # Select existing outcome with minimum (visits / weight) for unbiased expectation!
+    best_i = 0
+    best_ratio = cnode.outcome_visits[0] / cnode.outcome_weights[0]
+    for i in range(1, len(cnode.outcomes)):
+        r = cnode.outcome_visits[i] / cnode.outcome_weights[i]
+        if r < best_ratio:
+            best_ratio = r
+            best_i = i
+    return cnode.outcomes[best_i], best_i
 
 
 class _Node:
@@ -220,20 +386,28 @@ def _expand_nodes_with_net(
 
 
 def _backup_path(
-    path: list[tuple[_Node, int]],
+    path: list[tuple[_Node | _ChanceNode, int]],
     leaf_value: float,
     leaf_player: int,
 ) -> None:
     val = leaf_value
     val_player = leaf_player
-    for node, act_idx in reversed(path):
+    for node, idx in reversed(path):
+        if isinstance(node, _ChanceNode):
+            if node.parent_player != val_player:
+                val = -val
+                val_player = node.parent_player
+            node.visit_count += 1
+            node.value_sum += val
+            node.outcome_visits[idx] += 1
+            continue
         if node.player != val_player:
             val = -val
             val_player = node.player
         node.visit_count += 1
         node.value_sum += val
-        node.child_visits[act_idx] += 1
-        node.child_value_sum[act_idx] += val
+        node.child_visits[idx] += 1
+        node.child_value_sum[idx] += val
 
 
 def gumbel_search_batch(
@@ -263,6 +437,7 @@ def gumbel_search_batch(
     dummy_log = np.empty((0, defs.LOG_COLS), dtype=np.int16)
 
     roots: list[_Node] = []
+    crn_tables: list[dict[tuple[int, int, int, int], int]] = [{} for _ in range(bsz)]
     for b in range(bsz):
         s_copy = states_arr[b].copy()
         if cfg.randomize_undrawn and s_copy[defs.META_DONE] == 0:
@@ -344,9 +519,10 @@ def gumbel_search_batch(
                 root_act_idx = int(cand_arr[cand_slot])
                 phase_step[b] += 1
 
-                path: list[tuple[_Node, int]] = []
+                path: list[tuple[_Node | _ChanceNode, int]] = []
                 node = r
                 act_idx = root_act_idx
+                crn_b = crn_tables[b]
 
                 while True:
                     path.append((node, act_idx))
@@ -361,8 +537,33 @@ def gumbel_search_batch(
                             prebattle,
                             dummy_log,
                         )
-                        child = _Node(child_state, cfg.score_weight)
-                        node.children[act_idx] = child
+                        if cfg.use_chance_nodes:
+                            is_stoch, dp, tkey = _stochastic_draw_info(
+                                node.state, node.legal_actions[act_idx], child_state
+                            )
+                            if is_stoch:
+                                cnode = _ChanceNode(
+                                    node.state,
+                                    node.legal_actions[act_idx],
+                                    node.player,
+                                    dp,
+                                    tkey,
+                                )
+                                node.children[act_idx] = cnode
+                                child = cnode
+                            else:
+                                child = _Node(child_state, cfg.score_weight)
+                                node.children[act_idx] = child
+                        else:
+                            child = _Node(child_state, cfg.score_weight)
+                            node.children[act_idx] = child
+
+                    if isinstance(child, _ChanceNode):
+                        out_node, out_idx = _sample_chance_outcome(
+                            child, crn_b, rng, cfg, alive_buf, prebattle, dummy_log
+                        )
+                        path.append((child, out_idx))
+                        child = out_node
 
                     if child.terminal:
                         _backup_path(path, child.terminal_value, child.player)
@@ -419,7 +620,7 @@ def gumbel_search_batch(
         improved_pi = _softmax(improved_logits)
 
         improved_policy[b, r.legal_indices] = improved_pi.astype(np.float32)
-        root_values[b] = float(r.q_value())
+        root_values[b] = float(np.sum(improved_pi * q))
 
         cand_arr = candidates[b]
         if cand_arr is not None and len(cand_arr) > 0:

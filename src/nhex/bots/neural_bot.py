@@ -197,6 +197,10 @@ class GumbelMCTSBot(Bot):
         num_determinizations: int = 1,
         add_gumbel_noise: bool = False,
         score_weight: float = 0.05,
+        use_chance_nodes: bool = False,
+        pw_c: float = 1.2,
+        pw_alpha: float = 0.55,
+        use_crn: bool = True,
         name: str | None = None,
     ):
         self.model = model
@@ -208,8 +212,13 @@ class GumbelMCTSBot(Bot):
             score_weight=score_weight,
             add_gumbel_noise=add_gumbel_noise,
             randomize_undrawn=True,
+            use_chance_nodes=use_chance_nodes,
+            pw_c=pw_c,
+            pw_alpha=pw_alpha,
+            use_crn=use_crn,
         )
-        self.name = name or f"GumbelMCTS({num_simulations}s)"
+        tag = "ExpectiMCTS" if use_chance_nodes else "GumbelMCTS"
+        self.name = name or f"{tag}({num_simulations}s)"
         self._actions = np.empty((defs.MAX_LEGAL_ACTIONS, defs.ACTION_LEN), dtype=np.int8)
 
     def select_action(self, state: np.ndarray, rng: np.random.Generator) -> np.ndarray:

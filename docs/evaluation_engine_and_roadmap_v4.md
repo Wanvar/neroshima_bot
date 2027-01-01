@@ -55,9 +55,8 @@ W sparowanych meczach z zamianą stron (ten sam seed talii i matchup) aż **`50%
 
 Kiedy `Large v3` osiągnie swój praktyczny sufit (obecnie `it270`, można jeszcze dociągnąć do `it300` dla domknięcia ~5.4M próbek), kolejny duży skok jakości nie wymaga zmiany fundamentalnej architektury, lecz **4 konkretnych dźwigni specyficznych dla Neuroshimy Hex**:
 
-1. **[Największy gamechanger] Pola taktyczne pustych heksów + dokładne kanały `fast_battle` na wejściu (`encode/full.py`):**
-   - Zamiast wektorów zer na pustych heksach: wstrzyknięcie dla każdego pustego heksu `c` przychodzących własnych aur (`+M/+R/+I/Medic/Transport/QM/Extra`), wrogich zagrożeń (sieć, Sabotażysta, melee/ranged/Gauss) oraz kanału **blokady linii strzału w mój Sztab („bodyguard”)**.
-   - Dla zajętych heksów + globalnie: dokładny wynik `fast_battle()` (`sim_survives`, `sim_dmg`, `sim_hq_dmg`) — odpowiednik drabinek KataGo (`< 1.5 µs` w Numbie, 100% ekwiwariantne pod `C6`, uwalnia całą pojemność 10M sieci od ręcznej symulacji bitwy).
+1. **[ZROBIONE & ZAMROŻONE — `HexHybridNet v4`] Pola taktyczne pustych heksów + dokładne kanały `fast_battle` na wejściu (`encode/full.py`) + Cykliczna 6-ścienna głowa polityki (`hex_hybrid_net.py`):**
+   - Zweryfikowane w ścisłych testach A/B na `1.63M` shardów: **`Medium v4` (`1.8M` wag, 0 iteracji self-playu) pokonał `Large v3 it270` (`10.6M` wag, 270 iteracji) wynikiem `57.4%` (`+52 Elo`, `safeElo +9.5`, `LOS 97.8%`)**, a cykliczna 6-ścienna głowa polityki dołożyła kolejne **`+40 Elo` na czystej polityce (`55.8%` z `512g`, `LOS 99.94%`)** bez spowolnienia MCTS. Szczegóły i odrzucone ablacje (B, C) w [architecture_and_experiments.md](architecture_and_experiments.md).
 2. **[Zastąpienie determinizacji PIMC] Gumbel + Expecti-MCTS (Chance Nodes + Progressive Widening + Common Random Numbers):**
    - Ponieważ w NH 3.0 ręce są jawne, gra jest **stochastyczną grą z pełną informacją** (jak Backgammon, nie Poker).
    - Jedno wspólne głębokie drzewo na bieżącą deterministyczną turę + węzły losowe (Chance Nodes) tylko na `_end_turn` z dzielonymi losowaniami (CRN) między akcjami korzenia. Zero jasnowidzenia, 5–8× głębsza analiza bieżącej tury w GUI i brak halucynacji `det=1` w self-playu.

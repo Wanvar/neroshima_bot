@@ -17,7 +17,7 @@ from ..encode import full as encode_full
 from ..engine import rules
 from ..mcts.endgame_solver import solve_endgame_jit
 from ..mcts.gumbel import GumbelConfig, _terminal_value, gumbel_search_batch
-from ..models.compat import infer_arch_version, inspect_checkpoint
+from ..models.compat import infer_arch_flags, infer_arch_version, inspect_checkpoint
 from ..models.hex_hybrid_net import HexHybridNet
 from .base import Bot
 from .heuristic_bot import _randomize_both_undrawn
@@ -38,6 +38,7 @@ def load_hex_hybrid_checkpoint(
     sd = ckpt["model_state_dict"]
     inferred_arch = infer_arch_version(sd)
     arch_ver = int(cfg.get("arch_version", inferred_arch))
+    flags = infer_arch_flags(sd, arch_ver)
     model = HexHybridNet(
         d_model=cfg.get("d_model", 96),
         d_edge=cfg.get("d_edge", 36),
@@ -48,6 +49,7 @@ def load_hex_hybrid_checkpoint(
         dropout=cfg.get("dropout", 0.05),
         value_dropout=cfg.get("value_dropout", 0.25 if arch_ver >= 2 else 0.10),
         arch_version=arch_ver,
+        use_cyclic_policy=bool(cfg.get("use_cyclic_policy", flags["use_cyclic_policy"])),
     ).to(dev)
     model.load_state_dict(sd)
     model.eval()

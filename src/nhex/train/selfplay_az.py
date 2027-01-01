@@ -1005,9 +1005,10 @@ def main() -> None:
         if resume_ckpt is not None:
             sd_res = resume_ckpt["model_state_dict"]
             model_config = dict(resume_ckpt["model_config"])
-            from ..models.compat import infer_arch_version
+            from ..models.compat import infer_arch_flags, infer_arch_version
             inferred_arch = infer_arch_version(sd_res)
             model_config.setdefault("arch_version", inferred_arch)
+            model_config.setdefault("use_cyclic_policy", infer_arch_flags(sd_res, int(model_config["arch_version"]))["use_cyclic_policy"])
             model = HexHybridNet(**model_config).to(device)
             model.load_state_dict(sd_res, strict=True)
             log(f"[resume] Loaded compatible training state from iter {resume_ckpt['iteration']} ({args.resume})")
@@ -1017,12 +1018,14 @@ def main() -> None:
             model, init_ckpt = load_hex_hybrid_checkpoint(args.init_checkpoint, device=device, verify=True)
             model_config = dict(init_ckpt.get("model_config", {}))
             model_config["arch_version"] = model.arch_version
-            log(f"[init] Verified & loaded warm-start checkpoint: {args.init_checkpoint} (arch_v{model.arch_version})")
+            model_config["use_cyclic_policy"] = model.use_cyclic_policy
+            log(f"[init] Verified & loaded warm-start checkpoint: {args.init_checkpoint} (arch_v{model.arch_version}, cyclic={model.use_cyclic_policy})")
         else:
             model_config = get_model_preset(args.preset)
             if args.arch_version is not None:
                 model_config["arch_version"] = int(args.arch_version)
             model = HexHybridNet(**model_config).to(device)
+            model_config["use_cyclic_policy"] = model.use_cyclic_policy
             log(f"[init] Starting fresh HexHybridNet preset={args.preset} from random weights ({model_config})")
 
         # Continuous EMA actor generates self-play games (avoids 30-game gating stalls!)

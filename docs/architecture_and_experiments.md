@@ -56,6 +56,40 @@ Wszystkie 6 głównych pomysłów zostało przetestowanych na wspólnym, zamroż
 
 ## 3. Kluczowa lekcja z destylacji / `warmstart.py`
 
-- Na statycznym korpusie shardów (`~600k–1.1M` próbek) głowa **`wdl_head` osiąga minimum walidacyjne już w Epoce 2–3 (`0.582–0.593`, `~74%` acc)**.
+- Na statycznym korpusie shardów (`~600k–1.6M` próbek) głowa **`wdl_head` osiąga minimum walidacyjne już w Epoce 2–3 (`0.555–0.585`, `~74%` acc)**.
 - Trenowanie przez 6–10 epok na statycznym zbiorze silnie przeucza wartość (`wdl_val` rośnie o `+0.13 NLL`, z `0.585 → 0.711`), co szkodzi MCTS mimo spadającego `pol_loss`.
 - **Zasada dla przyszłych warmstartów (np. `v3 → v4`):** maksymalnie **2–3 epoki** na świeżych shardach, a potem od razu self-play.
+
+---
+
+## 4. Przełom `HexHybridNet v4` (Pillar #4) i ablacje jednostkowe (`v4` vs `v3` vs `it270`)
+
+Wszystkie testy przeprowadzono w ścisłej kontroli na 90 najnowszych czystych shardach po łatkach NH 3.0 (`iter_0181..0270`, **`1 627 908` próbek**, walidacja chronologiczna na nieoglądanych `97 675` stanach z `iter_0266..0270`, `epochs=3`, `bs=512`, `lr=8e-4`, `seed=42`, preset `medium` `~1.8M–2.05M` wag).
+
+### A. Główny skok: `Medium v4` (pola taktyczne + dokładny `fast_battle` na wejściu) vs `Medium v3 control` vs `Large v3 it270` (`10.6M` wag!)
+- **Kanały wejściowe `v4` (`board_tactical[19, 24]` + `global_tactical[8]`, opt-in `include_v4=True` — 0% narzutu dla `v1–v3`):**
+  - Puste i zajęte heksy: `is_empty`, 7 przyjaznych aur (`+M/+R/+I/Medyk/Transport/QM/Extra`), 7 wrogich zagrożeń (`Sieć/Sabotażysta/Scoper/melee/ranged LOS/Gauss/max_init`), 4 własne pokrycia, **2 kanały „bodyguard LOS” dla Sztabów** oraz **3 kanały dokładnego `battle.fast_battle()`** (`survives`, `dmg_taken`, `rem_hp_ratio`).
+  - Globalnie: obrażenia Sztabów, pozostałe HP Sztabów, **flagi natychmiastowego lethala** i różnica przeżywających jednostek.
+- **Koszt inferencji na `Large` (`10.75M` vs `10.61M`, CUDA Graphs bf16):** `encode(64)` `0.133 -> 0.452 ms`, **`infer_mcts(64)` `13.25 -> 13.88 ms` (`+4.8%`)**.
+- **Wyniki (`1 152` gier na Arenie):**
+  - Walidacja `wdl_loss`: `0.5710` (`Med-v3`) → **`0.5548` (`Med-v4`, `-0.0162` NLL, `+0.7 p.p.` acc)**; `hq_loss`: `0.0736 -> 0.0716`.
+  - `Med-v4` vs `Med-v3` **Value1Ply (`128g`)**: **`59.8% WR` (`+69 Elo`) | `OSR_k2 70.0%` | `safeElo +26.4` (`LOS 99.6%`)**.
+  - `Med-v4` vs `Med-v3` **MCTS `24s+S` (`256g`)**: **`54.9% WR` (`+34 Elo`) | `OSR_k2 60.0%` (`LOS 95.0%`)**.
+  - **`Med-v4` (`1.8M`, 0 iteracji self-playu!) vs `Large v3 it270` (`10.6M`, 270 iteracji!) (`128g @ 24s+S`)**: **`57.4% WR` (`+52 Elo`) | `OSR_k2 64.5%` | `safeElo +9.5` (`LOS 97.8%`)** (podczas gdy kontrolny `Med-v3` na tych samych rozdaniach zremisował `50.4% WR` / `OSR 50.0%`!).
+  - `Med-v4` vs `FastNew-S3` (`128g`): **`77.7% WR` | `OSR_k2 90.9%` | `safeElo +164.1`** (vs `Med-v3`: `74.2% WR` / `safeElo +132.7`).
+
+### B. Ablacje jednostkowe na bazie `Med-v4` (jedna zmiana naraz!)
+
+| Ablacja | `val` (`pol` / `wdl` / `top1`) | PolicyBot vs `Med-v4` | Value1Ply vs `Med-v4` | MCTS `24s+S` vs `Med-v4` | Decyzja |
+|---|---|---|---|---|---|
+| **Baseline `Med-v4`** | `1.5125` (`1.0883` / `0.5548` / `73.5%`) | — | — | — | Baza |
+| **A: Cykliczna głowa polityki 6-ścienna** (`use_cyclic_policy`) | `1.5114` (**`1.0857`** / `0.5569` / **`73.9%`**) | **`55.8% WR` (`512g`!) · `OSR 65.0%` · `safeElo +20.2` (`LOS 99.94%`)** | `50.4%` (`128g`) | **`51.1%` (`512g`, `252/19/241`)**; vs `it270`: **`56.6%` (`safeElo +8.4`, `LOS 97.8%`)** | **PRZYJĘTA do finalnego `v4`** (`+40 Elo` na czystej polityce, `0%` spowolnienia w MCTS) |
+| **B: +18 kierunkowych promieni/pancerza + Klaun + `n_empty`** | `1.5147` (`1.0890` / `0.5569` / `73.6%`) | `52.0%` (`256g`, `LOS 76%`) | **`43.0%` (`128g`, `LOS 3.9%`!)** | `48.8%` (`256g`, `LOS 33%`) | **ODRZUCONA** (rozmywa czyste 24 kanały `v4`, psuje głowę V) |
+| **C: Głowa `E1_real` (prawdziwa następna bitwa)** | `1.5097` (`1.0844` / `0.5566` / `73.8%`) | `52.7%` (`256g`, `LOS 84%`) | `55.1%` (`128g`, `LOS 90%`) | `51.4%` (`256g`, `LOS 71%`) | **ODRZUCONA** (z A w `AC_final` pogorszyła `wdl` do `0.5579` i dała `43.0%` V1 / `47.5%` MCTS — kolizja na wąskim gardle `v_feat`) |
+
+### C. Ostateczna, zamrożona architektura **`HexHybridNet v4`** (`arch_version=4`)
+- **Wejście:** `board_feats[19, 82]` + `board_tactical[19, 24]` + `global_feats[47]` + `global_tactical[8]` + `hands` + `deck_stats`.
+- **Backbone:** Dual-branch HexGNN (`W_dir[6]`) + Rel-Biased SDPA (`REL[32]`) + SwiGLU + QK-Norm.
+- **Głowa polityki:** Cykliczna 6-ścienna głowa `place`/`move` (`rot_gather[6,6]` dopasowująca wszystkie 6 ścianek kafelka `(r+s)%6` jednocześnie).
+- **Głowy wartości & treningowe aux:** `wdl_head` + `hq_hp_head` + treningowe `E4 (st_val)` i `E5 (opp_cell)` (bez zbędnego `E1`).
+- **Kompatybilność wsteczna:** `v1 / v2 / v3` oraz starszy `v4-nocyclic` są w 100% automatycznie wykrywane i obsługiwane przez `compat.py` i `neural_bot.py`.

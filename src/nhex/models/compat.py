@@ -70,6 +70,13 @@ def infer_arch_version(sd: dict[str, Any]) -> int:
     return 1
 
 
+def infer_arch_flags(sd: dict[str, Any], arch_ver: int) -> dict[str, bool]:
+    """Infer optional architecture flags directly from state_dict keys."""
+    return {
+        "use_cyclic_policy": "place_hand_sides.weight" in sd,
+    }
+
+
 def engine_metadata() -> dict[str, Any]:
     """Metadata dict embedded inside every newly saved HexHybridNet checkpoint."""
     return {
@@ -167,6 +174,8 @@ def inspect_checkpoint(path: str | Path) -> CheckpointReport:
     # 2. Direct tensor-shape inspection (catches legacy checkpoints even without engine_meta)
     inferred_arch = infer_arch_version(sd)
     arch_ver = int(cfg.get("arch_version", inferred_arch))
+    inferred_flags = infer_arch_flags(sd, arch_ver)
+    use_cyclic = bool(cfg.get("use_cyclic_policy", inferred_flags["use_cyclic_policy"]))
     w_tile = sd.get("tile_embedding.0.weight") if arch_ver >= 2 else sd.get("tile_embedding.weight")
     if w_tile is None:
         errors.append("brak wagi 'tile_embedding'")
@@ -219,6 +228,7 @@ def inspect_checkpoint(path: str | Path) -> CheckpointReport:
                 dropout=cfg.get("dropout", 0.05),
                 value_dropout=cfg.get("value_dropout", 0.25 if arch_ver >= 2 else 0.10),
                 arch_version=arch_ver,
+                use_cyclic_policy=use_cyclic,
             )
             dummy.load_state_dict(sd, strict=True)
             n_params = sum(t.numel() for t in dummy.parameters())

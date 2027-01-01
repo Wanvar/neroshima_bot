@@ -254,7 +254,7 @@ def parse_args() -> argparse.Namespace:
 
     # Architecture preset (individual flags override the chosen preset when explicitly set)
     p.add_argument("--preset", type=str, default="medium", choices=tuple(MODEL_PRESETS))
-    p.add_argument("--arch-version", type=int, default=None, choices=(1, 2, 3, 4), help="Override HexHybridNet arch_version (3=v3, 4=v4 tactical planes)")
+    p.add_argument("--arch-version", type=int, default=None, choices=(1, 2, 3, 4), help="Override HexHybridNet arch_version (3=v3, 4=v4 tactical planes + cyclic policy)")
     p.add_argument("--d-model", type=int, default=None)
     p.add_argument("--d-edge", type=int, default=None)
     p.add_argument("--nhead", type=int, default=None)
@@ -370,6 +370,7 @@ def main() -> None:
             if v is not None:
                 model_config[k] = v
         model = HexHybridNet(**model_config).to(device)
+        model_config["use_cyclic_policy"] = model.use_cyclic_policy
         use_v4 = model.arch_version >= 4
         n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
         log(f"[model] HexHybridNet preset={args.preset} | config={model_config} | params={n_params:,}")

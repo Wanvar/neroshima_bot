@@ -49,7 +49,20 @@ from ..game import (
     token_action,
 )
 from ..models.compat import CheckpointReport, engine_metadata, inspect_checkpoint
-from . import hex_draw
+from . import hex_draw, sandbox
+
+MID_TURN_SUBSTAGES = (
+    defs.STAGE_SELECT_TARGET,
+    defs.STAGE_MOVE_SRC,
+    defs.STAGE_MOVE_DST,
+    defs.STAGE_PUSH_SRC,
+    defs.STAGE_PUSH_ENEMY,
+    defs.STAGE_PUSH_DST,
+    defs.STAGE_MEDIC_PICK,
+    defs.STAGE_MEDIC_TARGET,
+    defs.STAGE_QM_CHOICE,
+    defs.STAGE_CLOWN_CHOICE,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
@@ -124,6 +137,25 @@ class NeuroshimaGUI(tk.Tk):
         self._board_radius: float = 46.0
         self._qm_dir_buttons: list[tuple[float, float, int]] = []  # (x, y, dir)
 
+        # Undo stack & state epoch (works for BOTH classic matches and Manual/Sandbox mode!)
+        self._undo_stack: list[dict] = []
+        self._max_undo: int = 300
+        self._state_epoch: int = 0
+
+        # Manual / Sandbox mode state
+        self.var_sandbox_mode = tk.BooleanVar(value=False)
+        self.var_sandbox_ask_human_draw = tk.BooleanVar(value=False)
+        self.sandbox_mode: bool = False
+        self.var_sb_tool = tk.StringVar(value="play")  # play | add | remove | edit_hp
+        self.var_sb_owner = tk.IntVar(value=defs.OWNER_P1)
+        self.var_sb_tile = tk.StringVar(value="")
+        self.var_sb_remove_to_pile = tk.BooleanVar(value=False)
+        self._sb_tile_map: dict[str, int] = {}
+        self._ai_turn_locked: bool = False
+        self._ai_locked_turn_key: tuple[int, int] | None = None
+        self._pending_draw: dict | None = None
+        self._draw_dialog_open: bool = False
+
         # Battle animation state
         self.var_anim_enabled = tk.BooleanVar(value=True)
         self.var_anim_speed = tk.StringVar(value="Normalnie (1×)")
@@ -155,6 +187,8 @@ class NeuroshimaGUI(tk.Tk):
         self.bind("<KeyPress-H>", lambda _e: self._on_hint_button())
         self.bind("<KeyPress-x>", lambda _e: self._on_discard_selected())
         self.bind("<KeyPress-X>", lambda _e: self._on_discard_selected())
+        self.bind("<Control-z>", lambda _e: self._on_undo_button())
+        self.bind("<Control-Z>", lambda _e: self._on_undo_button())
         self.bind("<space>", lambda _e: self._skip_battle_animation())
 
     # ------------------------------------------------------------------ #
@@ -302,13 +336,33 @@ class NeuroshimaGUI(tk.Tk):
                 insertbackground="#FFFFFF", relief=tk.FLAT, font=("Consolas", 9),
             ).pack(side=tk.LEFT, padx=(0, 10))
 
+        # Manual / Sandbox Mode option in Lobby
+        sb_lobby = tk.Frame(left, bg=hex_draw.BG_CARD, highlightthickness=1, highlightbackground="#6B4F1D")
+        sb_lobby.pack(fill=tk.X, padx=14, pady=(4, 4))
+        tk.Checkbutton(
+            sb_lobby,
+            text="Tryb Manualny / Sandbox (wybór dociągu AI + edytor)",
+            variable=self.var_sandbox_mode,
+            bg=hex_draw.BG_CARD, fg="#FFD166", selectcolor="#121722",
+            activebackground=hex_draw.BG_CARD, activeforeground="#FFE599",
+            font=("Segoe UI", 8, "bold"), anchor="w",
+        ).pack(fill=tk.X, padx=8, pady=(5, 1))
+        tk.Checkbutton(
+            sb_lobby,
+            text="Auto-pytaj też o ręczny dociąg Człowieka (gra fizyczna)",
+            variable=self.var_sandbox_ask_human_draw,
+            bg=hex_draw.BG_CARD, fg=hex_draw.TEXT_MUTED, selectcolor="#121722",
+            activebackground=hex_draw.BG_CARD, activeforeground="#FFFFFF",
+            font=("Segoe UI", 8), anchor="w",
+        ).pack(fill=tk.X, padx=18, pady=(0, 5))
+
         # Big Start button
         tk.Button(
             left, text="▶  ROZPOCZNIJ GRĘ", bg="#238636", fg="#FFFFFF",
             activebackground="#2EA043", activeforeground="#FFFFFF",
             relief=tk.FLAT, font=("Segoe UI", 12, "bold"), pady=10,
             command=self._start_game_from_lobby,
-        ).pack(fill=tk.X, padx=14, pady=(10, 14))
+        ).pack(fill=tk.X, padx=14, pady=(6, 12))
 
         # --- Right: Army Browser ---
         top_b = tk.Frame(right, bg=hex_draw.BG_PANEL)
@@ -534,7 +588,7 @@ class NeuroshimaGUI(tk.Tk):
         self.board_canvas.bind("<Motion>", self._on_board_motion)
         self.board_canvas.bind("<Leave>", self._on_board_leave)
         self.board_canvas.bind("<Button-1>", self._on_board_click)
-        self.board_canvas.bind("<Button-3>", lambda _e: self._rotate_preview(1))
+        self.board_canvas.bind("<Button-3>", self._on_board_right_click)
         self.board_canvas.bind("<MouseWheel>", lambda e: self._rotate_preview(1 if e.delta < 0 else -1))
 
         # Right: HUD, Hands, Controls, Live Eval & Battle Log
@@ -601,20 +655,111 @@ class NeuroshimaGUI(tk.Tk):
         )
         self.btn_pause.grid(row=1, column=1, sticky="ew", padx=2, pady=2)
 
+        self.btn_undo = tk.Button(
+            btn_grid, text="↶ Cofnij (Ctrl+Z)", bg="#5A3E28", fg="#FFFFFF", relief=tk.FLAT,
+            font=("Segoe UI", 9, "bold"), pady=4, state=tk.DISABLED, command=self._on_undo_button,
+        )
+        self.btn_undo.grid(row=2, column=0, sticky="ew", padx=2, pady=2)
+
+        self.btn_sandbox_toggle = tk.Button(
+            btn_grid, text="🛠 Sandbox: OFF", bg="#2E3545", fg=hex_draw.TEXT_MUTED, relief=tk.FLAT,
+            font=("Segoe UI", 8, "bold"), pady=4, command=self._toggle_sandbox_mode_live,
+        )
+        self.btn_sandbox_toggle.grid(row=2, column=1, sticky="ew", padx=2, pady=2)
+
         tk.Button(
             btn_grid, text="Nowa partia (te ustawienia)", bg="#22456B", fg="#FFFFFF", relief=tk.FLAT,
             font=("Segoe UI", 8), pady=4, command=self._start_game_from_lobby,
-        ).grid(row=2, column=0, sticky="ew", padx=2, pady=2)
+        ).grid(row=3, column=0, sticky="ew", padx=2, pady=2)
 
         tk.Button(
             btn_grid, text="← Wróć do Lobby", bg="#262E3F", fg=hex_draw.TEXT_MUTED, relief=tk.FLAT,
             font=("Segoe UI", 8), pady=4, command=lambda: self.notebook.select(self.tab_lobby),
-        ).grid(row=2, column=1, sticky="ew", padx=2, pady=2)
+        ).grid(row=3, column=1, sticky="ew", padx=2, pady=2)
         btn_grid.columnconfigure(0, weight=1)
         btn_grid.columnconfigure(1, weight=1)
 
+        # Collapsible Manual / Sandbox Toolkit panel (packed only when sandbox_mode is ON)
+        self.sandbox_panel = tk.Frame(
+            side, bg="#1C2230", highlightthickness=1, highlightbackground="#8C6D23",
+        )
+        self.lbl_sb_status = tk.Label(
+            self.sandbox_panel, text="SANDBOX AKTYWNY", bg="#1C2230", fg="#FFD166",
+            font=("Segoe UI", 8, "bold"), anchor="w",
+        )
+        self.lbl_sb_status.pack(fill=tk.X, padx=6, pady=(4, 2))
+
+        # Pending AI draw / manual draw action button
+        self.btn_sb_draw = tk.Button(
+            self.sandbox_panel, text="🎯 Wybierz dociąg / zmień rękę", bg="#238636", fg="#FFFFFF",
+            activebackground="#2EA043", relief=tk.FLAT, font=("Segoe UI", 8, "bold"), pady=4,
+            command=self._on_open_draw_picker_btn,
+        )
+        self.btn_sb_draw.pack(fill=tk.X, padx=6, pady=(0, 4))
+
+        # Tool mode selector row
+        tool_row = tk.Frame(self.sandbox_panel, bg="#1C2230")
+        tool_row.pack(fill=tk.X, padx=6, pady=(0, 3))
+        self._sb_tool_buttons: list[tk.Radiobutton] = []
+        for lbl, val in (("▶ Gra", "play"), ("➕ Dodaj", "add"), ("🗑 Usuń", "remove"), ("❤ HP/Obr", "edit_hp")):
+            rb = tk.Radiobutton(
+                tool_row, text=lbl, variable=self.var_sb_tool, value=val, indicatoron=False,
+                bg="#283145", fg=hex_draw.TEXT_PRIMARY, selectcolor="#8C6D23",
+                activebackground="#36425C", activeforeground="#FFFFFF",
+                relief=tk.FLAT, font=("Segoe UI", 8, "bold"), padx=6, pady=2,
+                command=self._on_sandbox_tool_changed,
+            )
+            rb.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=1)
+            self._sb_tool_buttons.append(rb)
+
+        # Add-tile selector row (Owner + Tile dropdown)
+        add_row = tk.Frame(self.sandbox_panel, bg="#1C2230")
+        add_row.pack(fill=tk.X, padx=6, pady=(0, 3))
+        self.rb_sb_p1 = tk.Radiobutton(
+            add_row, text="P1", variable=self.var_sb_owner, value=defs.OWNER_P1, indicatoron=False,
+            bg="#262E3F", fg=hex_draw.OWNER_RING[1], selectcolor="#5C2026",
+            relief=tk.FLAT, font=("Segoe UI", 8, "bold"), padx=6, pady=2,
+            command=self._refresh_sandbox_tile_choices,
+        )
+        self.rb_sb_p1.pack(side=tk.LEFT, padx=(0, 2))
+        self.rb_sb_p2 = tk.Radiobutton(
+            add_row, text="P2", variable=self.var_sb_owner, value=defs.OWNER_P2, indicatoron=False,
+            bg="#262E3F", fg=hex_draw.OWNER_RING[2], selectcolor="#184C5C",
+            relief=tk.FLAT, font=("Segoe UI", 8, "bold"), padx=6, pady=2,
+            command=self._refresh_sandbox_tile_choices,
+        )
+        self.rb_sb_p2.pack(side=tk.LEFT, padx=(0, 4))
+        self.combo_sb_tile = ttk.Combobox(add_row, textvariable=self.var_sb_tile, state="readonly", width=26)
+        self.combo_sb_tile.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        # Utility row (Pile editor, Remove->pile checkbox, Battle, Swap turn)
+        util_row = tk.Frame(self.sandbox_panel, bg="#1C2230")
+        util_row.pack(fill=tk.X, padx=6, pady=(0, 5))
+        self.btn_sb_pile = tk.Button(
+            util_row, text="📦 Kupki/Ręce", bg="#2C4266", fg="#FFFFFF", relief=tk.FLAT,
+            font=("Segoe UI", 8, "bold"), padx=6, pady=2, command=self._open_pile_editor_dialog,
+        )
+        self.btn_sb_pile.pack(side=tk.LEFT, padx=(0, 3))
+        self.btn_sb_battle = tk.Button(
+            util_row, text="⚔ Bitwa", bg="#7A2E2E", fg="#FFFFFF", relief=tk.FLAT,
+            font=("Segoe UI", 8, "bold"), padx=6, pady=2, command=self._on_sandbox_battle,
+        )
+        self.btn_sb_battle.pack(side=tk.LEFT, padx=(0, 3))
+        self.btn_sb_swap = tk.Button(
+            util_row, text="⇄ Tura", bg="#394359", fg="#FFFFFF", relief=tk.FLAT,
+            font=("Segoe UI", 8), padx=6, pady=2, command=self._on_sandbox_swap_player,
+        )
+        self.btn_sb_swap.pack(side=tk.LEFT, padx=(0, 3))
+        self.chk_sb_ret = tk.Checkbutton(
+            util_row, text="Usuń→kupka", variable=self.var_sb_remove_to_pile,
+            bg="#1C2230", fg=hex_draw.TEXT_MUTED, selectcolor="#121722",
+            activebackground="#1C2230", activeforeground="#FFFFFF", font=("Segoe UI", 7),
+        )
+        self.chk_sb_ret.pack(side=tk.RIGHT)
+
         # Battle animation controls
-        anim_row = tk.Frame(side, bg=hex_draw.BG_PANEL)
+        self.anim_row = tk.Frame(side, bg=hex_draw.BG_PANEL)
+        anim_row = self.anim_row
         anim_row.pack(fill=tk.X, padx=10, pady=(4, 2))
         tk.Checkbutton(
             anim_row, text="Animuj bitwy", variable=self.var_anim_enabled,
@@ -689,11 +834,7 @@ class NeuroshimaGUI(tk.Tk):
         return EndgameSolverWrapper(mcts)
 
     def _start_game_from_lobby(self) -> None:
-        self._cancel_battle_animation()
-        if self._bot_job is not None:
-            self.after_cancel(self._bot_job)
-            self._bot_job = None
-        self.bot_thinking = False
+        self._bump_epoch()
         self.bot_paused = False
         self.btn_pause.config(text="Pauza botów")
         self.eval_model = None
@@ -726,9 +867,31 @@ class NeuroshimaGUI(tk.Tk):
         self.preview_rot = 0
         self.hover_cell = None
 
+        # Reset Undo stack & Sandbox / AI draw-lock state
+        self._undo_stack.clear()
+        self.sandbox_mode = bool(self.var_sandbox_mode.get())
+        self.var_sb_tool.set("play")
+        self.var_sb_owner.set(self.game.current_player)
+        self._ai_turn_locked = False
+        self._ai_locked_turn_key = None
+        self._pending_draw = None
+        self._draw_dialog_open = False
+
+        if self.sandbox_mode and self.controllers.get(self.game.current_player) is not None:
+            # Pause before AI's opening move so user can edit board/piles or start AI turn
+            self._pending_draw = {
+                "player": self.game.current_player,
+                "kept_count": len(self.game.hand(self.game.current_player)),
+                "draw_count": 0,
+                "is_ai": True,
+                "turn": self.game.turn,
+                "reason": "Start tury AI (Sztab)",
+            }
+
         self._clear_log()
+        mode_tag = " [TRYB MANUALNY / SANDBOX]" if self.sandbox_mode else ""
         self._append_log(
-            f"=== NOWA GRA (seed={seed}) ===\n"
+            f"=== NOWA GRA (seed={seed}){mode_tag} ===\n"
             f"P1: {tiles.ARMY_NAMES[a1]} ({c1_name}) vs P2: {tiles.ARMY_NAMES[a2]} ({c2_name})\n"
             f"Zaczyna: P{self.game.current_player}\n"
         )
@@ -762,6 +925,27 @@ class NeuroshimaGUI(tk.Tk):
             else:
                 btxt = f"KONIEC GRY — WYGRYWA P{g.winner} ({g.army_name(g.winner)})! (HQ HP: {g.hq_hp(1)} vs {g.hq_hp(2)})"
             bcol = "#1E6F3D"
+        elif self.sandbox_mode and self._pending_draw is not None and self._pending_draw.get("is_ai"):
+            pd = self._pending_draw
+            btxt = (
+                f"⏸ SANDBOX — Wybierz dociąg dla AI P{pd['player']} ({g.army_name(pd['player'])}, "
+                f"{pd['draw_count']} szt.) aby uruchomić i zablokować turę AI"
+            )
+            bcol = "#8C5B12"
+        elif self.sandbox_mode and self._ai_turn_locked:
+            btxt, _ = STAGE_BANNERS.get(g.stage, (f"STAGE {g.stage}", "#3B2667"))
+            btxt = f"🔒 TURA AI ZABLOKOWANA [P{g.current_player} — {g.army_name(g.current_player)}]  {btxt}"
+            bcol = "#3B2667"
+        elif self.sandbox_mode and self.var_sb_tool.get() != "play":
+            tmode = self.var_sb_tool.get()
+            if tmode == "add":
+                btxt = f"🛠 SANDBOX [DODAJ]: P{self.var_sb_owner.get()} — kliknij puste pole (R/PPM/kółko = obrót)"
+            elif tmode == "remove":
+                dst_s = "wróci na kupkę" if self.var_sb_remove_to_pile.get() else "trafi do odrzuconych"
+                btxt = f"🛠 SANDBOX [USUŃ]: kliknij kafelek na planszy aby usunąć ({dst_s})"
+            else:
+                btxt = "🛠 SANDBOX [HP / OBRÓT]: LPM = +1 rana (-1 HP), PPM = ulecz (+1 HP), kółko/R na polu = obrót"
+            bcol = "#6B4F1D"
         else:
             btxt, bcol = STAGE_BANNERS.get(g.stage, (f"STAGE {g.stage}", "#1F3B5C"))
             btxt = f"[P{g.current_player} — {g.army_name(g.current_player)}]  {btxt}"
@@ -773,6 +957,9 @@ class NeuroshimaGUI(tk.Tk):
             text=f"Tura {g.turn} | {phase_s}{fl_s} | Akcje z ręki: {g.placements_left}",
             bg=bcol,
         )
+
+        # Undo button & Sandbox panel sync
+        self._sync_undo_and_sandbox_ui()
 
         # Status bars
         self.p1_status_lbl.config(
@@ -1031,8 +1218,21 @@ class NeuroshimaGUI(tk.Tk):
         if is_anim:
             return
 
-        # Hover ghost preview for PLACE or MOVE_DST
-        if not g.done and self._is_human_turn() and self.hover_cell is not None:
+        # Hover ghost preview for Sandbox ADD tool, or normal PLACE / MOVE_DST
+        if self.sandbox_mode and not self._ai_turn_locked and self.var_sb_tool.get() == "add" and self.hover_cell is not None:
+            hc = self.hover_cell
+            if int(cells[hc, defs.COL_TYPE]) == defs.T_NONE:
+                t_sel = self._sb_tile_map.get(self.var_sb_tile.get())
+                if t_sel is not None:
+                    hx, hy = self._cell_centers[hc]
+                    sb_own = int(self.var_sb_owner.get())
+                    rot = self.preview_rot % max(1, int(tiles.ROT_PERIOD[t_sel]))
+                    hex_draw.draw_hex_tile(
+                        self.board_canvas, hx, hy, R, t_sel, rot=rot,
+                        owner=sb_own, army_id=g.army(sb_own),
+                        highlight_color="#FFD166", ghost=True,
+                    )
+        elif not g.done and self._is_human_turn() and self.hover_cell is not None:
             hc = self.hover_cell
             hx, hy = self._cell_centers[hc]
             if g.stage == defs.STAGE_PLACE and self.selected_hand_idx is not None and hc in legal_place_cells:
@@ -1086,11 +1286,42 @@ class NeuroshimaGUI(tk.Tk):
         return best_c
 
     def _rotate_preview(self, delta: int) -> None:
-        if self.game is None or self.game.done or not self._is_human_turn():
+        g = self.game
+        if g is None or self._anim_active:
+            return
+        if self.sandbox_mode and not self._ai_turn_locked:
+            tmode = self.var_sb_tool.get()
+            if tmode == "add":
+                self.preview_rot = (self.preview_rot + delta) % defs.N_ROTS
+                self._redraw_board()
+                return
+            if tmode == "edit_hp" and self.hover_cell is not None:
+                hc = self.hover_cell
+                if int(g.cells[hc, defs.COL_TYPE]) != defs.T_NONE:
+                    self._push_undo(f"[Sandbox] Obrót pole {hc}")
+                    t, hp_rem, new_r = sandbox.sandbox_edit_board_tile(g.state, hc, delta_dmg=0, delta_rot=delta)
+                    self._append_log(f"[Sandbox] Obrót {tiles.TILE_NAMES[t]} @ {hc} -> rot={new_r}\n")
+                    self._refresh_game_ui()
+                return
+        if g.done or not self._is_human_turn():
             return
         self.preview_rot = (self.preview_rot + delta) % defs.N_ROTS
         self._redraw_hands()
         self._redraw_board()
+
+    def _on_board_right_click(self, event: tk.Event) -> None:
+        g = self.game
+        if g is None or self._anim_active:
+            return
+        if self.sandbox_mode and not self._ai_turn_locked and self.var_sb_tool.get() == "edit_hp":
+            c = self._cell_at_xy(event.x, event.y)
+            if c is not None and int(g.cells[c, defs.COL_TYPE]) != defs.T_NONE:
+                self._push_undo(f"[Sandbox] Uleczenie pole {c}")
+                t, hp_rem, _ = sandbox.sandbox_edit_board_tile(g.state, c, delta_dmg=-1, delta_rot=0)
+                self._append_log(f"[Sandbox] +1 HP: {tiles.TILE_NAMES[t]} @ {c} (HP={hp_rem}/{int(tiles.HP[t])})\n")
+                self._refresh_game_ui()
+            return
+        self._rotate_preview(1)
 
     def _on_board_motion(self, event: tk.Event) -> None:
         if self._anim_active:
@@ -1175,7 +1406,49 @@ class NeuroshimaGUI(tk.Tk):
 
     def _on_board_click(self, event: tk.Event) -> None:
         g = self.game
-        if g is None or g.done or not self._is_human_turn():
+        if g is None or self._anim_active:
+            return
+
+        # Sandbox board editor tools (when enabled and NOT inside a locked AI turn!)
+        if self.sandbox_mode and not self._ai_turn_locked and self.var_sb_tool.get() != "play":
+            c = self._cell_at_xy(event.x, event.y)
+            if c is None:
+                return
+            tmode = self.var_sb_tool.get()
+            try:
+                if tmode == "add":
+                    t_sel = self._sb_tile_map.get(self.var_sb_tile.get())
+                    if t_sel is None:
+                        return
+                    sb_own = int(self.var_sb_owner.get())
+                    rot = self.preview_rot % max(1, int(tiles.ROT_PERIOD[t_sel]))
+                    self._push_undo(f"[Sandbox] Dodaj {tiles.TILE_NAMES[t_sel]} @ {c}")
+                    src_zone = sandbox.sandbox_place_on_board(g.state, c, sb_own, t_sel, rot=rot)
+                    self._append_log(
+                        f"[Sandbox] Dodano P{sb_own} {tiles.TILE_NAMES[t_sel]} @ {c} (rot={rot}, z: {src_zone})\n"
+                    )
+                    self._refresh_game_ui()
+                elif tmode == "remove":
+                    ret_pile = bool(self.var_sb_remove_to_pile.get())
+                    self._push_undo(f"[Sandbox] Usuń pole {c}")
+                    t_rem, own_rem = sandbox.sandbox_remove_from_board(g.state, c, return_to_pile=ret_pile)
+                    dst_lbl = "kupka" if ret_pile else "odrzucone"
+                    self._append_log(f"[Sandbox] Usunięto P{own_rem} {tiles.TILE_NAMES[t_rem]} z pola {c} -> {dst_lbl}\n")
+                    self._refresh_game_ui()
+                elif tmode == "edit_hp":
+                    self._push_undo(f"[Sandbox] -1 HP pole {c}")
+                    t_ed, hp_rem, _ = sandbox.sandbox_edit_board_tile(g.state, c, delta_dmg=1, delta_rot=0)
+                    self._append_log(f"[Sandbox] -1 HP: {tiles.TILE_NAMES[t_ed]} @ {c} (HP={hp_rem}/{int(tiles.HP[t_ed])})\n")
+                    self._refresh_game_ui()
+            except ValueError as exc:
+                # Roll back the pre-pushed undo entry on validation error
+                if self._undo_stack:
+                    self._undo_stack.pop()
+                self._append_log(f"[Sandbox!] {exc}\n")
+                self._sync_undo_and_sandbox_ui()
+            return
+
+        if g.done or not self._is_human_turn():
             return
 
         # Check Quartermaster direction buttons first
@@ -1612,6 +1885,634 @@ class NeuroshimaGUI(tk.Tk):
         self._anim_job = self.after(16, self._tick_battle_animation)
 
     # ------------------------------------------------------------------ #
+    # Undo stack (Classic + Manual/Sandbox) & Sandbox Tools / Draw Picker
+    # ------------------------------------------------------------------ #
+    def _bump_epoch(self) -> None:
+        """Invalidate any in-flight bot worker or battle animation cleanly."""
+        self._state_epoch += 1
+        self._cancel_battle_animation()
+        if self._bot_job is not None:
+            self.after_cancel(self._bot_job)
+            self._bot_job = None
+        self.bot_thinking = False
+
+    def _push_undo(self, label: str) -> None:
+        g = self.game
+        if g is None:
+            return
+        self._undo_stack.append(
+            {
+                "state": g.state.copy(),
+                "ai_turn_locked": self._ai_turn_locked,
+                "ai_locked_turn_key": self._ai_locked_turn_key,
+                "pending_draw": dict(self._pending_draw) if self._pending_draw is not None else None,
+                "label": label,
+            }
+        )
+        if len(self._undo_stack) > self._max_undo:
+            self._undo_stack.pop(0)
+
+    def _on_undo_button(self) -> None:
+        g = self.game
+        if g is None or not self._undo_stack:
+            return
+        self._bump_epoch()
+        snap = self._undo_stack.pop()
+        g.state[:] = snap["state"]
+        self._ai_turn_locked = bool(snap["ai_turn_locked"])
+        self._ai_locked_turn_key = snap["ai_locked_turn_key"]
+        self._pending_draw = snap["pending_draw"]
+        self.selected_hand_idx = None
+        self.hover_cell = None
+
+        # If Undo lands on a bot's turn (classic mode OR inside a locked AI turn), pause auto-play
+        # so the bot doesn't immediately re-execute before the user can undo further or edit!
+        is_bot_now = self.controllers.get(g.current_player) is not None
+        extra_note = ""
+        if is_bot_now and not (self.sandbox_mode and self._pending_draw is not None and self._pending_draw.get("is_ai")):
+            self.bot_paused = True
+            self.btn_pause.config(text="Wznów boty")
+            extra_note = " (boty wstrzymane — kliknij Wznów lub Cofnij dalej)"
+
+        self._append_log(f"↶ [Cofnij] Przywrócono stan sprzed: {snap['label']}{extra_note}\n")
+        self._refresh_game_ui()
+
+    def _toggle_sandbox_mode_live(self) -> None:
+        if self.game is None:
+            self.var_sandbox_mode.set(not self.var_sandbox_mode.get())
+            return
+        if self._ai_turn_locked:
+            messagebox.showinfo(
+                "Tura AI zablokowana",
+                "Poczekaj aż AI zakończy bieżącą turę lub użyj Cofnij (Ctrl+Z).",
+            )
+            return
+        self.sandbox_mode = not self.sandbox_mode
+        self.var_sandbox_mode.set(self.sandbox_mode)
+        self.var_sb_tool.set("play")
+        if not self.sandbox_mode:
+            self._pending_draw = None
+            self._ai_turn_locked = False
+            self._ai_locked_turn_key = None
+        elif self.controllers.get(self.game.current_player) is not None and not self.game.done:
+            # Entering sandbox on an AI turn: stop auto-play and let user control draw/lock
+            self._bump_epoch()
+            self._pending_draw = {
+                "player": self.game.current_player,
+                "kept_count": len(self.game.hand(self.game.current_player)),
+                "draw_count": 0,
+                "is_ai": True,
+                "turn": self.game.turn,
+                "reason": "Kontrola tury AI (Sandbox)",
+            }
+        self._append_log(f"[Tryb] Sandbox {'WŁĄCZONY' if self.sandbox_mode else 'WYŁĄCZONY'}\n")
+        self._refresh_game_ui()
+        if not self.sandbox_mode:
+            self._schedule_bot_if_needed()
+
+    def _on_sandbox_tool_changed(self) -> None:
+        self.selected_hand_idx = None
+        self.preview_rot = 0
+        self._refresh_game_ui()
+
+    def _refresh_sandbox_tile_choices(self) -> None:
+        g = self.game
+        if g is None:
+            return
+        p = int(self.var_sb_owner.get())
+        aid = g.army(p)
+        zones = sandbox.get_zone_counts(g.state, p)
+        hq_id = int(tiles.ARMY_HQ[aid])
+        cand_ids = [hq_id] + [
+            t for t in range(1, tiles.N_TYPES)
+            if int(tiles.ARMY_DECK_COUNTS[aid, t]) > 0 and tiles.IS_PLACEABLE[t]
+        ]
+        prev_tid = self._sb_tile_map.get(self.var_sb_tile.get())
+        self._sb_tile_map.clear()
+        labels: list[str] = []
+        chosen_lbl = ""
+        for t in cand_ids:
+            u = zones["undrawn"][t]
+            h = zones["hand"][t]
+            d = zones["discard"][t]
+            avail = u + h + d
+            short = hex_draw.SHORT_LABELS.get(tiles.TILE_NAMES[t], tiles.TILE_NAMES[t])
+            lbl = f"{short} [dost:{avail} | k:{u} r:{h} o:{d}]"
+            self._sb_tile_map[lbl] = t
+            labels.append(lbl)
+            if prev_tid == t:
+                chosen_lbl = lbl
+        self.combo_sb_tile["values"] = labels
+        if chosen_lbl:
+            self.var_sb_tile.set(chosen_lbl)
+        elif labels:
+            self.var_sb_tile.set(labels[0])
+
+    def _sync_undo_and_sandbox_ui(self) -> None:
+        n_undo = len(self._undo_stack)
+        self.btn_undo.config(
+            text=f"↶ Cofnij ({n_undo})" if n_undo > 0 else "↶ Cofnij (Ctrl+Z)",
+            state=tk.NORMAL if n_undo > 0 else tk.DISABLED,
+        )
+        if self.sandbox_mode:
+            self.btn_sandbox_toggle.config(text="🛠 Sandbox: ON", bg="#8C6D23", fg="#FFFFFF")
+            if not self.sandbox_panel.winfo_ismapped():
+                self.sandbox_panel.pack(fill=tk.X, padx=10, pady=(4, 2), before=self.anim_row)
+            self._refresh_sandbox_tile_choices()
+
+            locked = self._ai_turn_locked
+            edit_state = tk.DISABLED if locked else tk.NORMAL
+            for rb in self._sb_tool_buttons:
+                rb.config(state=edit_state)
+            self.rb_sb_p1.config(state=edit_state)
+            self.rb_sb_p2.config(state=edit_state)
+            self.combo_sb_tile.config(state="disabled" if locked else "readonly")
+            self.btn_sb_pile.config(state=edit_state)
+            self.btn_sb_battle.config(state=edit_state)
+            self.btn_sb_swap.config(state=edit_state)
+            self.chk_sb_ret.config(state=edit_state)
+
+            if locked:
+                self.lbl_sb_status.config(
+                    text="🔒 TURA AI ZABLOKOWANA — AI gra normalnie (Cofnij aby przerwać)",
+                    fg="#C792EA",
+                )
+                self.btn_sb_draw.config(
+                    text="🔒 Tura AI w toku...", bg="#3A3154", state=tk.DISABLED,
+                )
+            elif self._pending_draw is not None and self._pending_draw.get("is_ai"):
+                pd = self._pending_draw
+                k = int(pd["draw_count"])
+                self.lbl_sb_status.config(
+                    text=f"⏸ OCZEKIWANIE NA DOCIĄG AI: P{pd['player']} ({pd['reason']}, {k} szt.)",
+                    fg="#FFD166",
+                )
+                self.btn_sb_draw.config(
+                    text=f"🎯 Wybierz dociąg AI (P{pd['player']}, {k} szt.) i ZABLOKUJ turę ▶",
+                    bg="#238636", state=tk.NORMAL,
+                )
+            else:
+                self.lbl_sb_status.config(
+                    text="🛠 SANDBOX GOTOWY — edycja planszy, kupki i dociągów odblokowana",
+                    fg="#72F5B4",
+                )
+                self.btn_sb_draw.config(
+                    text="🎯 Ręczny dociąg / zmień rękę aktywnego gracza",
+                    bg="#2A5B4C", state=tk.NORMAL,
+                )
+        else:
+            self.btn_sandbox_toggle.config(text="🛠 Sandbox: OFF", bg="#2E3545", fg=hex_draw.TEXT_MUTED)
+            if self.sandbox_panel.winfo_ismapped():
+                self.sandbox_panel.pack_forget()
+
+    def _on_sandbox_battle(self) -> None:
+        g = self.game
+        if g is None or self._anim_active or self._ai_turn_locked:
+            return
+        self._push_undo("[Sandbox] Ręczna Bitwa")
+        try:
+            finished, log_end = sandbox.sandbox_start_manual_battle(g.state, g._prebattle, g._log)
+        except ValueError as exc:
+            self._undo_stack.pop()
+            self._append_log(f"[Sandbox!] {exc}\n")
+            return
+        g._log_count = log_end
+        self._append_log("[Sandbox] Wywołano Bitwę!\n")
+        if g._log_count > 0:
+            for line in g.battle_log().splitlines():
+                self._append_log(f"  {line}\n")
+        if g._log_count > 0 and self.var_anim_enabled.get():
+            self._start_battle_animation(
+                g._prebattle.copy(),
+                np.zeros(defs.N_CELLS, dtype=np.int8),
+                g._log[:g._log_count].copy(),
+            )
+            return
+        self._refresh_game_ui()
+        self._schedule_bot_if_needed()
+
+    def _on_sandbox_swap_player(self) -> None:
+        g = self.game
+        if g is None or self._anim_active or self._ai_turn_locked:
+            return
+        new_p = 3 - g.current_player
+        self._push_undo(f"[Sandbox] Zmiana aktywnego gracza -> P{new_p}")
+        try:
+            sandbox.sandbox_set_active_player(g.state, new_p)
+        except ValueError as exc:
+            self._undo_stack.pop()
+            self._append_log(f"[Sandbox!] {exc}\n")
+            return
+        self._pending_draw = None
+        if self.controllers.get(new_p) is not None and not g.done:
+            self._pending_draw = {
+                "player": new_p,
+                "kept_count": len(g.hand(new_p)),
+                "draw_count": 0,
+                "is_ai": True,
+                "turn": g.turn,
+                "reason": "Przełączono turę na AI",
+            }
+        self._append_log(f"[Sandbox] Aktywny gracz zmieniony na P{new_p} ({g.army_name(new_p)})\n")
+        self._refresh_game_ui()
+
+    def _on_open_draw_picker_btn(self) -> None:
+        g = self.game
+        if g is None or g.done or self._ai_turn_locked:
+            return
+        if self._pending_draw is not None:
+            self._open_draw_picker_dialog(self._pending_draw)
+            return
+        # Manual draw/edit for active player's current hand
+        cur = g.current_player
+        hlen = len(g.hand(cur))
+        self._open_draw_picker_dialog(
+            {
+                "player": cur,
+                "kept_count": 0,
+                "draw_count": hlen,
+                "is_ai": self.controllers.get(cur) is not None,
+                "turn": g.turn,
+                "reason": "Ręczna podmiana ręki",
+            }
+        )
+
+    def _open_draw_picker_dialog(self, draw_info: dict) -> None:
+        g = self.game
+        if g is None or g.done or self._draw_dialog_open:
+            return
+        player = int(draw_info["player"])
+        kept_count = int(draw_info["kept_count"])
+        draw_count = int(draw_info["draw_count"])
+        is_ai = bool(draw_info["is_ai"])
+        reason = str(draw_info.get("reason", "Dociąg"))
+
+        hand_now = g.hand(player).tolist()
+        kept_count = max(0, min(kept_count, len(hand_now)))
+        draw_count = max(0, len(hand_now) - kept_count)
+        kept_tiles = [int(x) for x in hand_now[:kept_count]]
+        avail_pool = sandbox.get_draw_pool_counts(g.state, player, kept_count)
+        total_avail = sum(avail_pool.values())
+        army_id = g.army(player)
+
+        self._draw_dialog_open = True
+        dlg = tk.Toplevel(self)
+        dlg.title(f"Wybór dociągu — P{player} ({g.army_name(player)})")
+        dlg.configure(bg=hex_draw.BG_PANEL)
+        dlg.geometry("680x540")
+        dlg.transient(self)
+        dlg.grab_set()
+
+        def _on_close():
+            self._draw_dialog_open = False
+            dlg.destroy()
+
+        dlg.protocol("WM_DELETE_WINDOW", _on_close)
+
+        # Header
+        hdr_bg = "#6B4214" if is_ai else "#1F3B5C"
+        hdr = tk.Frame(dlg, bg=hdr_bg)
+        hdr.pack(fill=tk.X)
+        role_lbl = f"AI ({self.controller_labels[player]})" if is_ai else "Człowiek"
+        tk.Label(
+            hdr,
+            text=f"P{player} {g.army_name(player)} [{role_lbl}]  |  Tura {g.turn}  |  {reason}",
+            bg=hdr_bg, fg="#FFFFFF", font=("Segoe UI", 10, "bold"), pady=8, padx=12,
+        ).pack(anchor="w")
+
+        info_txt = (
+            f"Wybierz dokładnie {draw_count} żeton(y) ze zweryfikowanej kupki gracza P{player} "
+            f"(pozostało na kupce: {total_avail} szt.). Zero wyczarowywania spoza talii!"
+            if draw_count > 0
+            else "Brak nowych żetonów do dobrania w tej turze — zatwierdź aby uruchomić i zablokować turę AI."
+        )
+        tk.Label(
+            dlg, text=info_txt, bg=hex_draw.BG_PANEL, fg="#FFD166" if is_ai else hex_draw.TEXT_PRIMARY,
+            font=("Segoe UI", 9), wraplength=640, justify=tk.LEFT,
+        ).pack(anchor="w", padx=12, pady=(8, 6))
+
+        # Selected slots row
+        slots_frame = tk.Frame(dlg, bg=hex_draw.BG_CARD, highlightthickness=1, highlightbackground=hex_draw.BORDER_SUBTLE)
+        slots_frame.pack(fill=tk.X, padx=12, pady=(0, 8))
+        lbl_slots_hdr = tk.Label(
+            slots_frame, text="", bg=hex_draw.BG_CARD, fg=hex_draw.TEXT_PRIMARY,
+            font=("Segoe UI", 9, "bold"), anchor="w",
+        )
+        lbl_slots_hdr.pack(fill=tk.X, padx=10, pady=(6, 4))
+        slots_row = tk.Frame(slots_frame, bg=hex_draw.BG_CARD)
+        slots_row.pack(fill=tk.X, padx=10, pady=(0, 8))
+
+        chosen: list[int] = []
+
+        # Scrollable pool grid
+        pool_wrap = tk.Frame(dlg, bg=hex_draw.BG_MAIN, highlightthickness=1, highlightbackground=hex_draw.BORDER_SUBTLE)
+        pool_wrap.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 8))
+        pool_cv = tk.Canvas(pool_wrap, bg=hex_draw.BG_MAIN, highlightthickness=0)
+        pool_sb = ttk.Scrollbar(pool_wrap, orient=tk.VERTICAL, command=pool_cv.yview)
+        pool_inner = tk.Frame(pool_cv, bg=hex_draw.BG_MAIN)
+        pool_inner.bind("<Configure>", lambda _e: pool_cv.configure(scrollregion=pool_cv.bbox("all")))
+        pool_cv.create_window((0, 0), window=pool_inner, anchor="nw")
+        pool_cv.configure(yscrollcommand=pool_sb.set)
+        pool_cv.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        pool_sb.pack(side=tk.RIGHT, fill=tk.Y)
+        pool_cv.bind("<MouseWheel>", lambda e: pool_cv.yview_scroll(int(-1 * (e.delta / 120)), "units"))
+
+        # Bottom controls
+        bot_bar = tk.Frame(dlg, bg=hex_draw.BG_PANEL)
+        bot_bar.pack(fill=tk.X, padx=12, pady=(0, 10))
+        confirm_lbl = "🔒 Zatwierdź dociąg i ZABLOKUJ turę AI ▶" if is_ai else "✓ Zatwierdź wybrany dociąg"
+        btn_confirm = tk.Button(
+            bot_bar, text=confirm_lbl, bg="#238636", fg="#FFFFFF",
+            activebackground="#2EA043", relief=tk.FLAT, font=("Segoe UI", 9, "bold"), padx=12, pady=6,
+        )
+        btn_confirm.pack(side=tk.RIGHT)
+
+        def _render_picker():
+            for w in slots_row.winfo_children():
+                w.destroy()
+            for w in pool_inner.winfo_children():
+                w.destroy()
+
+            lbl_slots_hdr.config(
+                text=f"Ręka P{player}: zatrzymane={len(kept_tiles)} | wybrane do dobrania: {len(chosen)}/{draw_count}"
+            )
+
+            # Kept tiles (from previous turn / HQ)
+            for kt in kept_tiles:
+                short = hex_draw.SHORT_LABELS.get(tiles.TILE_NAMES[kt], tiles.TILE_NAMES[kt])
+                tk.Label(
+                    slots_row, text=f"📌 {short}\n(w ręce)", bg="#2A3244", fg="#B0BCD4",
+                    font=("Segoe UI", 8, "bold"), padx=10, pady=6, relief=tk.FLAT,
+                ).pack(side=tk.LEFT, padx=4)
+
+            # Chosen draw slots
+            for idx_c, ct in enumerate(chosen):
+                short = hex_draw.SHORT_LABELS.get(tiles.TILE_NAMES[ct], tiles.TILE_NAMES[ct])
+                tk.Button(
+                    slots_row, text=f"✓ {short}\n(kliknij aby usunąć)", bg="#22573A", fg="#FFFFFF",
+                    activebackground="#8C2D2D", relief=tk.FLAT, font=("Segoe UI", 8, "bold"), padx=10, pady=5,
+                    command=lambda i=idx_c: (chosen.pop(i), _render_picker()),
+                ).pack(side=tk.LEFT, padx=4)
+
+            for _ in range(draw_count - len(chosen)):
+                tk.Label(
+                    slots_row, text="[ wolny slot ]\nwybierz poniżej", bg="#141925", fg="#5F7094",
+                    font=("Segoe UI", 8), padx=12, pady=6, highlightthickness=1, highlightbackground="#3A4763",
+                ).pack(side=tk.LEFT, padx=4)
+
+            # Remaining pool counts after subtracting `chosen`
+            rem_pool = avail_pool.copy()
+            for ct in chosen:
+                rem_pool[ct] -= 1
+
+            tile_types_sorted = sorted(
+                [t for t, c in avail_pool.items() if c > 0],
+                key=lambda t: (int(tiles.CATEGORY[t]), tiles.TILE_NAMES[t]),
+            )
+            cols = 4
+            for i_t, tid in enumerate(tile_types_sorted):
+                r, c = divmod(i_t, cols)
+                rem_c = rem_pool[tid]
+                short = hex_draw.SHORT_LABELS.get(tiles.TILE_NAMES[tid], tiles.TILE_NAMES[tid])
+                cat_col = {
+                    tiles.CAT_HQ: "#5E4819",
+                    tiles.CAT_UNIT: "#1F3B5C",
+                    tiles.CAT_MODULE: "#204A3D",
+                    tiles.CAT_TOKEN: "#4D2959",
+                }.get(int(tiles.CATEGORY[tid]), "#262E3F")
+                can_pick = rem_c > 0 and len(chosen) < draw_count
+                btn = tk.Button(
+                    pool_inner,
+                    text=f"{short}\n×{rem_c} na kupce",
+                    width=16, height=3,
+                    bg=cat_col if can_pick else "#171B24",
+                    fg="#FFFFFF" if can_pick else "#4F5A70",
+                    activebackground="#355C8C",
+                    relief=tk.FLAT,
+                    font=("Segoe UI", 8, "bold"),
+                    state=tk.NORMAL if can_pick else tk.DISABLED,
+                    command=lambda t_id=tid: (chosen.append(t_id), _render_picker()),
+                )
+                btn.grid(row=r, column=c, padx=5, pady=5, sticky="nsew")
+
+            btn_confirm.config(state=tk.NORMAL if len(chosen) == draw_count else tk.DISABLED)
+
+        def _fill_random():
+            rem_pool = avail_pool.copy()
+            for ct in chosen:
+                rem_pool[ct] -= 1
+            flat = []
+            for t_id, cnt in rem_pool.items():
+                flat.extend([t_id] * cnt)
+            need = draw_count - len(chosen)
+            if need > 0 and len(flat) >= need:
+                picks = self.rng.choice(flat, size=need, replace=False)
+                chosen.extend(int(x) for x in picks)
+            _render_picker()
+
+        def _confirm():
+            if len(chosen) != draw_count:
+                return
+            self._push_undo(f"[Sandbox] Dociąg P{player} ({draw_count} szt.)")
+            try:
+                if draw_count > 0:
+                    sandbox.apply_manual_draw(g.state, player, kept_count, chosen)
+            except ValueError as exc:
+                self._undo_stack.pop()
+                messagebox.showerror("Błąd weryfikacji kupki", str(exc), parent=dlg)
+                return
+
+            names = ", ".join(hex_draw.SHORT_LABELS.get(tiles.TILE_NAMES[t], tiles.TILE_NAMES[t]) for t in chosen)
+            self._pending_draw = None
+            if is_ai:
+                self._ai_turn_locked = True
+                self._ai_locked_turn_key = (g.turn, player)
+                self.bot_paused = False
+                self.btn_pause.config(text="Pauza botów")
+                self.var_sb_tool.set("play")
+                self._append_log(
+                    f"🔒 [Sandbox] Dociąg AI P{player}: [{names or 'Sztab'}] — TURA AI ZABLOKOWANA (normalne zasady)\n"
+                )
+            else:
+                self._append_log(f"🎯 [Sandbox] Ręczny dociąg P{player}: [{names}]\n")
+
+            self._draw_dialog_open = False
+            dlg.destroy()
+            self._refresh_game_ui()
+            self._schedule_bot_if_needed()
+
+        btn_confirm.config(command=_confirm)
+        tk.Button(
+            bot_bar, text="🎲 Wylosuj z kupki", bg="#2A354D", fg="#FFFFFF", relief=tk.FLAT,
+            font=("Segoe UI", 8, "bold"), padx=10, pady=6, command=_fill_random,
+        ).pack(side=tk.LEFT)
+        tk.Button(
+            bot_bar, text="↺ Wyczyść", bg="#3A3154", fg="#FFFFFF", relief=tk.FLAT,
+            font=("Segoe UI", 8), padx=10, pady=6, command=lambda: (chosen.clear(), _render_picker()),
+        ).pack(side=tk.LEFT, padx=6)
+        tk.Button(
+            bot_bar, text="Anuluj (wróć do edycji)", bg="#262E3F", fg=hex_draw.TEXT_MUTED, relief=tk.FLAT,
+            font=("Segoe UI", 8), padx=10, pady=6, command=_on_close,
+        ).pack(side=tk.LEFT)
+
+        _render_picker()
+
+    def _open_pile_editor_dialog(self) -> None:
+        g = self.game
+        if g is None or self._ai_turn_locked:
+            return
+        dlg = tk.Toplevel(self)
+        dlg.title("Edytor Kupek i Rąk (Ścisła konserwacja 35 żetonów)")
+        dlg.configure(bg=hex_draw.BG_PANEL)
+        dlg.geometry("760x580")
+        dlg.transient(self)
+        dlg.grab_set()
+
+        p_var = tk.IntVar(value=g.current_player)
+        top = tk.Frame(dlg, bg=hex_draw.BG_PANEL)
+        top.pack(fill=tk.X, padx=12, pady=8)
+        tk.Label(
+            top, text="Edytujesz talię gracza:", bg=hex_draw.BG_PANEL, fg=hex_draw.TEXT_PRIMARY,
+            font=("Segoe UI", 10, "bold"),
+        ).pack(side=tk.LEFT, padx=(0, 8))
+
+        lbl_check = tk.Label(top, text="", bg=hex_draw.BG_PANEL, fg="#5CE19A", font=("Consolas", 9, "bold"))
+        lbl_check.pack(side=tk.RIGHT)
+
+        hand_frame = tk.Frame(dlg, bg=hex_draw.BG_CARD, highlightthickness=1, highlightbackground=hex_draw.BORDER_SUBTLE)
+        hand_frame.pack(fill=tk.X, padx=12, pady=(0, 8))
+        hand_row = tk.Frame(hand_frame, bg=hex_draw.BG_CARD)
+        hand_row.pack(fill=tk.X, padx=10, pady=6)
+
+        list_wrap = tk.Frame(dlg, bg=hex_draw.BG_MAIN, highlightthickness=1, highlightbackground=hex_draw.BORDER_SUBTLE)
+        list_wrap.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 8))
+        cv = tk.Canvas(list_wrap, bg=hex_draw.BG_MAIN, highlightthickness=0)
+        sb = ttk.Scrollbar(list_wrap, orient=tk.VERTICAL, command=cv.yview)
+        inner = tk.Frame(cv, bg=hex_draw.BG_MAIN)
+        inner.bind("<Configure>", lambda _e: cv.configure(scrollregion=cv.bbox("all")))
+        cv.create_window((0, 0), window=inner, anchor="nw")
+        cv.configure(yscrollcommand=sb.set)
+        cv.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        cv.bind("<MouseWheel>", lambda e: cv.yview_scroll(int(-1 * (e.delta / 120)), "units"))
+
+        def _do_op(label: str, fn):
+            self._push_undo(f"[Kupka] {label}")
+            try:
+                fn()
+            except ValueError as exc:
+                self._undo_stack.pop()
+                messagebox.showerror("Nie można wykonać", str(exc), parent=dlg)
+                return
+            self._append_log(f"[Kupka] {label}\n")
+            self._refresh_game_ui()
+            _render()
+
+        def _render():
+            for w in hand_row.winfo_children():
+                w.destroy()
+            for w in inner.winfo_children():
+                w.destroy()
+
+            p = int(p_var.get())
+            aid = g.army(p)
+            zones = sandbox.get_zone_counts(g.state, p)
+            ok = sandbox.verify_deck_conservation(g.state, p)
+            u_tot = sum(zones["undrawn"].values())
+            h_tot = sum(zones["hand"].values())
+            b_tot = sum(zones["board"].values())
+            d_tot = sum(zones["discard"].values())
+            lbl_check.config(
+                text=f"Kupka:{u_tot} | Ręka:{h_tot} | Plansza:{b_tot} | Odrz.:{d_tot}  [Σ={u_tot+h_tot+b_tot+d_tot}/35 {'✓' if ok else '✗'}]",
+                fg="#5CE19A" if ok else "#FF6B6B",
+            )
+
+            tk.Label(
+                hand_row, text=f"Ręka P{p} ({h_tot}/3):", bg=hex_draw.BG_CARD, fg=hex_draw.TEXT_PRIMARY,
+                font=("Segoe UI", 9, "bold"),
+            ).pack(side=tk.LEFT, padx=(0, 8))
+            h_list = g.hand(p).tolist()
+            if not h_list:
+                tk.Label(hand_row, text="(pusta)", bg=hex_draw.BG_CARD, fg=hex_draw.TEXT_MUTED, font=("Segoe UI", 8)).pack(side=tk.LEFT)
+            for hi, ht in enumerate(h_list):
+                short = hex_draw.SHORT_LABELS.get(tiles.TILE_NAMES[ht], tiles.TILE_NAMES[ht])
+                box = tk.Frame(hand_row, bg="#243047", padx=6, pady=4)
+                box.pack(side=tk.LEFT, padx=4)
+                tk.Label(box, text=f"[{hi}] {short}", bg="#243047", fg="#FFFFFF", font=("Segoe UI", 8, "bold")).pack(side=tk.LEFT, padx=(0, 4))
+                tk.Button(
+                    box, text="→Kupka", bg="#2B4D3F", fg="#FFFFFF", relief=tk.FLAT, font=("Segoe UI", 7),
+                    command=lambda idx=hi, pl=p, nm=short: _do_op(
+                        f"P{pl} Ręka→Kupka ({nm})", lambda: sandbox.move_hand_to_pile(g.state, pl, idx)
+                    ),
+                ).pack(side=tk.LEFT, padx=1)
+                tk.Button(
+                    box, text="→Odrz.", bg="#6E2B2B", fg="#FFFFFF", relief=tk.FLAT, font=("Segoe UI", 7),
+                    command=lambda idx=hi, pl=p, nm=short: _do_op(
+                        f"P{pl} Ręka→Odrzucone ({nm})", lambda: sandbox.move_hand_to_discard(g.state, pl, idx)
+                    ),
+                ).pack(side=tk.LEFT, padx=1)
+
+            # Table header
+            for col_i, htxt in enumerate(("Żeton", "Kupka", "Ręka", "Plansza", "Odrz.", "Akcje (Kupka / Ręka / Odrzucone)")):
+                tk.Label(
+                    inner, text=htxt, bg="#1C2230", fg="#A8B6D0",
+                    font=("Segoe UI", 8, "bold"), padx=8, pady=4,
+                ).grid(row=0, column=col_i, sticky="ew")
+
+            off_counts = sandbox.official_army_counts(aid)
+            tids = sorted(off_counts.keys(), key=lambda t: (int(tiles.CATEGORY[t]), tiles.TILE_NAMES[t]))
+            for row_i, tid in enumerate(tids, start=1):
+                bg_r = "#141925" if row_i % 2 == 1 else "#181E2C"
+                short = hex_draw.SHORT_LABELS.get(tiles.TILE_NAMES[tid], tiles.TILE_NAMES[tid])
+                u_c, h_c, b_c, d_c = zones["undrawn"][tid], zones["hand"][tid], zones["board"][tid], zones["discard"][tid]
+                tk.Label(inner, text=short, bg=bg_r, fg="#FFFFFF", font=("Segoe UI", 8, "bold"), anchor="w", padx=8).grid(row=row_i, column=0, sticky="ew")
+                tk.Label(inner, text=str(u_c), bg=bg_r, fg="#72F5B4" if u_c > 0 else "#4F5A70", font=("Consolas", 9, "bold"), width=6).grid(row=row_i, column=1)
+                tk.Label(inner, text=str(h_c), bg=bg_r, fg="#FFD166" if h_c > 0 else "#4F5A70", font=("Consolas", 9), width=5).grid(row=row_i, column=2)
+                tk.Label(inner, text=str(b_c), bg=bg_r, fg="#7CC6FE" if b_c > 0 else "#4F5A70", font=("Consolas", 9), width=6).grid(row=row_i, column=3)
+                tk.Label(inner, text=str(d_c), bg=bg_r, fg="#FF8A80" if d_c > 0 else "#4F5A70", font=("Consolas", 9), width=6).grid(row=row_i, column=4)
+
+                act_f = tk.Frame(inner, bg=bg_r)
+                act_f.grid(row=row_i, column=5, sticky="w", padx=6, pady=2)
+                tk.Button(
+                    act_f, text="+ Wstaw na kupkę", bg="#236647" if d_c > 0 else "#1E2430",
+                    fg="#FFFFFF" if d_c > 0 else "#4F5A70", relief=tk.FLAT, font=("Segoe UI", 7, "bold"), padx=6,
+                    state=tk.NORMAL if d_c > 0 else tk.DISABLED,
+                    command=lambda t_id=tid, pl=p, nm=short: _do_op(
+                        f"P{pl} Odrzucone→Kupka ({nm})", lambda: sandbox.move_discard_to_pile(g.state, pl, t_id)
+                    ),
+                ).pack(side=tk.LEFT, padx=2)
+                tk.Button(
+                    act_f, text="- Usuń z kupki", bg="#6B3232" if u_c > 0 else "#1E2430",
+                    fg="#FFFFFF" if u_c > 0 else "#4F5A70", relief=tk.FLAT, font=("Segoe UI", 7), padx=6,
+                    state=tk.NORMAL if u_c > 0 else tk.DISABLED,
+                    command=lambda t_id=tid, pl=p, nm=short: _do_op(
+                        f"P{pl} Kupka→Odrzucone ({nm})", lambda: sandbox.move_pile_to_discard(g.state, pl, t_id)
+                    ),
+                ).pack(side=tk.LEFT, padx=2)
+                can_draw = u_c > 0 and h_tot < defs.HAND_SIZE
+                tk.Button(
+                    act_f, text="→ Dobierz na rękę", bg="#2A4D7A" if can_draw else "#1E2430",
+                    fg="#FFFFFF" if can_draw else "#4F5A70", relief=tk.FLAT, font=("Segoe UI", 7, "bold"), padx=6,
+                    state=tk.NORMAL if can_draw else tk.DISABLED,
+                    command=lambda t_id=tid, pl=p, nm=short: _do_op(
+                        f"P{pl} Kupka→Ręka ({nm})", lambda: sandbox.move_pile_to_hand(g.state, pl, t_id)
+                    ),
+                ).pack(side=tk.LEFT, padx=2)
+
+        for pl, col in ((defs.OWNER_P1, hex_draw.OWNER_RING[1]), (defs.OWNER_P2, hex_draw.OWNER_RING[2])):
+            tk.Radiobutton(
+                top, text=f"P{pl} ({g.army_name(pl)})", variable=p_var, value=pl, indicatoron=False,
+                bg=hex_draw.BG_CARD, fg=col, selectcolor="#2B364D",
+                relief=tk.FLAT, font=("Segoe UI", 9, "bold"), padx=10, pady=3, command=_render,
+            ).pack(side=tk.LEFT, padx=3)
+
+        tk.Button(
+            dlg, text="Zamknij", bg="#262E3F", fg="#FFFFFF", relief=tk.FLAT,
+            font=("Segoe UI", 9, "bold"), pady=6, command=dlg.destroy,
+        ).pack(fill=tk.X, padx=12, pady=(0, 10))
+        _render()
+
+    # ------------------------------------------------------------------ #
     # Action application & async bot stepping (with Blind Judge masking!)
     # ------------------------------------------------------------------ #
     def _apply_action(self, act: np.ndarray, actor_tag: str) -> None:
@@ -1620,9 +2521,16 @@ class NeuroshimaGUI(tk.Tk):
             return
         desc = g.format_action(act)
         turn_before = g.turn
+        player_before = g.current_player
+        stage_before = g.stage
+        hlen_before = {defs.OWNER_P1: len(g.hand(defs.OWNER_P1)), defs.OWNER_P2: len(g.hand(defs.OWNER_P2))}
         was_in_battle = int(g.state[defs.META_BATTLE_INIT]) >= 0
         before_cells = g.cells.copy()
         before_pending = g.state[defs.PENDING_DMG_OFF: defs.PENDING_DMG_OFF + defs.PENDING_DMG_LEN].copy()
+
+        # Push Undo snapshot BEFORE stepping!
+        self._push_undo(f"T{turn_before:02d} {actor_tag}: {desc}")
+        self._state_epoch += 1
 
         g.step(act, validate=True)
         self._append_log(f"T{turn_before:02d} {actor_tag}: {desc}\n")
@@ -1631,9 +2539,74 @@ class NeuroshimaGUI(tk.Tk):
             for line in g.battle_log().splitlines():
                 self._append_log(f"  {line}\n")
         if g.done:
+            self._ai_turn_locked = False
+            self._ai_locked_turn_key = None
+            self._pending_draw = None
             self._append_log(
                 f"=== KONIEC GRY: Winner=P{g.winner} | HQ HP P1={g.hq_hp(1)} vs P2={g.hq_hp(2)} ===\n"
             )
+        elif self.sandbox_mode:
+            # Check if a locked AI turn finished (turn advanced or Mulligan redraw occurred!)
+            is_substage = (int(g.state[defs.META_BATTLE_INIT]) >= 0) or (g.stage in MID_TURN_SUBSTAGES)
+            turn_changed = (g.turn != turn_before)
+            mulligan_redrew = (
+                stage_before == defs.STAGE_MULLIGAN
+                and int(act[defs.ACT_KIND]) == defs.ACT_DISCARD
+            )
+
+            if turn_changed and not is_substage:
+                self._ai_turn_locked = False
+                self._ai_locked_turn_key = None
+                self._pending_draw = None
+
+                new_p = g.current_player
+                kept = hlen_before[new_p]
+                new_hlen = len(g.hand(new_p))
+                k_drawn = max(0, new_hlen - kept)
+                is_ai_now = self.controllers.get(new_p) is not None
+                if is_ai_now:
+                    self._pending_draw = {
+                        "player": new_p,
+                        "kept_count": kept,
+                        "draw_count": k_drawn,
+                        "is_ai": True,
+                        "turn": g.turn,
+                        "reason": "Dociąg nowej tury AI" if k_drawn > 0 else "Start tury AI (brak nowych żetonów)",
+                    }
+                elif k_drawn > 0 and self.var_sandbox_ask_human_draw.get():
+                    self._pending_draw = {
+                        "player": new_p,
+                        "kept_count": kept,
+                        "draw_count": k_drawn,
+                        "is_ai": False,
+                        "turn": g.turn,
+                        "reason": "Ręczny dociąg Człowieka",
+                    }
+            elif mulligan_redrew:
+                # Mulligan discarded whole hand & redrew k new tiles -> pause & ask user to pick them!
+                cur_p = g.current_player
+                k_drawn = len(g.hand(cur_p))
+                is_ai_now = self.controllers.get(cur_p) is not None
+                if is_ai_now:
+                    self._ai_turn_locked = False
+                    self._ai_locked_turn_key = None
+                    self._pending_draw = {
+                        "player": cur_p,
+                        "kept_count": 0,
+                        "draw_count": k_drawn,
+                        "is_ai": True,
+                        "turn": g.turn,
+                        "reason": "Mulligan AI (wymiana ręki)",
+                    }
+                elif k_drawn > 0 and self.var_sandbox_ask_human_draw.get():
+                    self._pending_draw = {
+                        "player": cur_p,
+                        "kept_count": 0,
+                        "draw_count": k_drawn,
+                        "is_ai": False,
+                        "turn": g.turn,
+                        "reason": "Mulligan Człowieka",
+                    }
 
         if g._log_count > 0 and self.var_anim_enabled.get():
             anim_start_cells = before_cells if was_in_battle else g._prebattle.copy()
@@ -1649,9 +2622,25 @@ class NeuroshimaGUI(tk.Tk):
         g = self.game
         if g is None or g.done or self.bot_thinking or self.bot_paused or self._anim_active:
             return
+
+        # In Manual/Sandbox mode, NEVER start a new AI turn until the user picks & locks the draw!
+        if self.sandbox_mode and self._pending_draw is not None:
+            pd = self._pending_draw
+            if pd.get("is_ai") or self.var_sandbox_ask_human_draw.get():
+                if not self._draw_dialog_open:
+                    self.after(60, lambda info=dict(pd): self._open_draw_picker_dialog(info) if self._pending_draw is not None else None)
+                return
+
         bot = self.controllers.get(g.current_player)
         if bot is None:
             return
+
+        if self.sandbox_mode:
+            is_substage = (int(g.state[defs.META_BATTLE_INIT]) >= 0) or (g.stage in MID_TURN_SUBSTAGES)
+            if not is_substage and not self._ai_turn_locked:
+                # Safety guard: wait for user draw confirmation & lock
+                return
+
         delay_ms = 180 if (self.controllers[1] is not None and self.controllers[2] is not None) else 120
         self._bot_job = self.after(delay_ms, self._run_bot_turn_async)
 
@@ -1664,8 +2653,13 @@ class NeuroshimaGUI(tk.Tk):
         bot = self.controllers.get(cur)
         if bot is None:
             return
+        if self.sandbox_mode:
+            is_substage = (int(g.state[defs.META_BATTLE_INIT]) >= 0) or (g.stage in MID_TURN_SUBSTAGES)
+            if not is_substage and not self._ai_turn_locked:
+                return
 
         self.bot_thinking = True
+        epoch = self._state_epoch
         # Always pass a blind-judge masked copy of state so bot never sees hidden draw order!
         obs = mask_hidden_state(g.state, self.rng)
         seed = int(self.rng.integers(1, 2**31 - 1))
@@ -1673,11 +2667,14 @@ class NeuroshimaGUI(tk.Tk):
         def _worker():
             local_rng = np.random.default_rng(seed)
             act = bot.select_action(obs, local_rng)
-            self.after(0, lambda: self._finish_bot_turn(act, cur, bot.name))
+            self.after(0, lambda: self._finish_bot_turn(act, cur, bot.name, epoch))
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _finish_bot_turn(self, act: np.ndarray, expected_player: int, bot_name: str) -> None:
+    def _finish_bot_turn(self, act: np.ndarray, expected_player: int, bot_name: str, epoch: int) -> None:
+        if epoch != self._state_epoch:
+            # Stale worker from before Undo / Reset -> discard cleanly!
+            return
         self.bot_thinking = False
         g = self.game
         if g is None or g.done or g.current_player != expected_player:

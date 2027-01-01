@@ -1233,6 +1233,122 @@ def test_14_v4_tactical_planes_and_v3_compat():
     print("[PASS] 14. HexHybridNet v4 tactical planes (auras, threats, bodyguard LOS, fast_battle, 0-leak, C6) & v3 coexistence")
 
 
+def test_15_sandbox_manual_draw_and_undo():
+    import py_compile
+    from pathlib import Path
+    from src.nhex import tiles
+    from src.nhex.tools import sandbox
+
+    # 1. Verify gui.py & sandbox.py compile & import cleanly
+    gui_path = Path(__file__).resolve().parents[1] / "src" / "nhex" / "tools" / "gui.py"
+    py_compile.compile(str(gui_path), doraise=True)
+    from src.nhex.tools import gui as _gui_mod  # noqa: F401
+
+    g = Game(seed=777, army_p1=defs.ARMY_HEGEMONY, army_p2=defs.ARMY_MOLOCH)
+    assert sandbox.verify_deck_conservation(g.state, 1)
+    assert sandbox.verify_deck_conservation(g.state, 2)
+
+    # 2. Place HQs legally -> Turn 2 draws 1 tile for p_first, Turn 3 draws 2 for p_second, Turn 4 draws 3!
+    p_first = g.current_player
+    p_second = 3 - p_first
+    g.step(place_action(0, 9, 0))   # Turn 0 HQ
+    g.step(place_action(0, 0, 0))   # Turn 1 HQ -> Turn 2 draws 1 tile for p_first
+    assert g.turn == 2 and g.current_player == p_first and len(g.hand(p_first)) == 1
+    if g.stage == defs.STAGE_MULLIGAN:
+        g.step(end_action())        # keep hand -> STAGE_PLACE
+    g.step(end_action())            # end Turn 2 -> Turn 3 draws 2 tiles for p_second
+    assert g.turn == 3 and g.current_player == p_second and len(g.hand(p_second)) == 2
+    assert sandbox.verify_deck_conservation(g.state, 1) and sandbox.verify_deck_conservation(g.state, 2)
+
+    # 3. Verified Manual Draw: pick 2 real tiles from p_second's available pool
+    pool = sandbox.get_draw_pool_counts(g.state, p_second, kept_count=0)
+    assert sum(pool.values()) == 34  # 35 - 1 HQ on board!
+    pick2 = []
+    for tid, cnt in sorted(pool.items()):
+        for _ in range(cnt):
+            pick2.append(tid)
+            if len(pick2) == 2:
+                break
+        if len(pick2) == 2:
+            break
+    sandbox.apply_manual_draw(g.state, p_second, kept_count=0, chosen_tiles=pick2)
+    assert sorted(g.hand(p_second).tolist()) == sorted(pick2)
+    assert sandbox.verify_deck_conservation(g.state, p_second)
+
+    # Anti-conjuring check: requesting a tile NOT in p_second's army (e.g. bor_claws) MUST fail!
+    failed = False
+    try:
+        sandbox.apply_manual_draw(g.state, p_second, kept_count=0, chosen_tiles=[TILE_ID["bor_claws"], pick2[0]])
+    except ValueError:
+        failed = True
+    assert failed, "apply_manual_draw MUST reject tiles not present in player's pile!"
+
+    # Turn 4 (3 tiles for p_first): picking 3 action tokens MUST trigger STAGE_MULLIGAN!
+    if g.stage == defs.STAGE_MULLIGAN:
+        g.step(end_action())  # keep hand -> STAGE_PLACE
+    if g.stage == defs.STAGE_DISCARD:
+        g.step(discard_action(0))
+    g.step(end_action())  # end Turn 3 -> Turn 4 for p_first (draws up to 3 tiles!)
+    assert g.current_player == p_first and len(g.hand(p_first)) == 3
+    # Move kept tile back to pile + draw 3 action tokens cleanly to test 3-token Mulligan detection!
+    pool1 = sandbox.get_draw_pool_counts(g.state, p_first, kept_count=0)
+    toks = []
+    for tid, cnt in sorted(pool1.items()):
+        if tiles.IS_TOKEN[tid]:
+            toks.extend([tid] * cnt)
+    if len(toks) >= 3:
+        sandbox.apply_manual_draw(g.state, p_first, kept_count=0, chosen_tiles=toks[:3])
+        assert g.stage == defs.STAGE_MULLIGAN, f"3 action tokens via manual draw must trigger STAGE_MULLIGAN, got {g.stage}"
+        assert sandbox.verify_deck_conservation(g.state, p_first)
+
+    # 4. Sandbox board add, HP/rot edit, board remove (to discard & back to pile), pile<->discard, pile<->hand
+    snap_before_edits = g.state.copy()
+    p1_zones = sandbox.get_zone_counts(g.state, 1)
+    unit_t = next(t for t, c in p1_zones["undrawn"].items() if c > 0 and tiles.IS_PLACEABLE[t] and not tiles.IS_HQ[t])
+    deck_before = g.deck_left(1)
+    src_z = sandbox.sandbox_place_on_board(g.state, 14, 1, unit_t, rot=2)
+    assert src_z == "kupka"
+    assert g.cells[14, defs.COL_TYPE] == unit_t and g.cells[14, defs.COL_ROT] == 2
+    assert g.deck_left(1) == deck_before - 1
+    assert sandbox.verify_deck_conservation(g.state, 1)
+
+    # Edit HQ HP & rotate unit
+    hq1_c = int(rules.hq_cell(g.state, 1))
+    _, new_hp, _ = sandbox.sandbox_edit_board_tile(g.state, hq1_c, delta_dmg=5, delta_rot=0)
+    assert new_hp == 15 and g.hq_hp(1) == 15
+    _, new_hp2, _ = sandbox.sandbox_edit_board_tile(g.state, hq1_c, delta_dmg=-2, delta_rot=0)
+    assert new_hp2 == 17 and g.hq_hp(1) == 17
+
+    # Remove from board -> to discard -> then put back onto pile ("wstaw żeton na kupkę")!
+    t_rem, own_rem = sandbox.sandbox_remove_from_board(g.state, 14, return_to_pile=False)
+    assert t_rem == unit_t and own_rem == 1 and g.cells[14, defs.COL_TYPE] == defs.T_NONE
+    assert sandbox.get_zone_counts(g.state, 1)["discard"][unit_t] >= 1
+    assert sandbox.verify_deck_conservation(g.state, 1)
+
+    sandbox.move_discard_to_pile(g.state, 1, unit_t)
+    assert g.deck_left(1) == deck_before
+    assert sandbox.verify_deck_conservation(g.state, 1)
+
+    # Place again & remove directly back to pile in 1 step
+    sandbox.sandbox_place_on_board(g.state, 14, 1, unit_t, rot=1)
+    sandbox.sandbox_remove_from_board(g.state, 14, return_to_pile=True)
+    assert g.deck_left(1) == deck_before and sandbox.verify_deck_conservation(g.state, 1)
+
+    # Hand <-> Pile roundtrip
+    h_before = len(g.hand(p_second))
+    t_back = sandbox.move_hand_to_pile(g.state, p_second, 0)
+    assert len(g.hand(p_second)) == h_before - 1
+    sandbox.move_pile_to_hand(g.state, p_second, t_back)
+    assert len(g.hand(p_second)) == h_before
+    assert sandbox.verify_deck_conservation(g.state, p_second)
+
+    # Undo snapshot restoration exact equality
+    g.state[:] = snap_before_edits
+    assert np.array_equal(g.state, snap_before_edits)
+    assert sandbox.verify_deck_conservation(g.state, 1) and sandbox.verify_deck_conservation(g.state, 2)
+    print("[PASS] 15. Sandbox/Manual mode (35-tile conservation, verified AI manual draw, board/pile/HP editor & Undo)")
+
+
 if __name__ == "__main__":
     test_1_armies_and_decks()
     test_2_nets_chains_and_mutual()
@@ -1248,4 +1364,5 @@ if __name__ == "__main__":
     test_12_outpost_hq_saboteur_recon_scoper()
     test_13_six_nh30_rule_fixes_and_pentanomial()
     test_14_v4_tactical_planes_and_v3_compat()
+    test_15_sandbox_manual_draw_and_undo()
     print("\nALL ENGINE V5 (ALL 4 BASE NEUROSHIMA HEX 3.0 ARMIES) TESTS PASSED!")

@@ -651,7 +651,10 @@ def train_on_buffer(
 ) -> dict[str, float]:
     model.train()
     use_v3_aux = model.arch_version >= 3
-    acc = {"loss": 0.0, "policy_loss": 0.0, "wdl_loss": 0.0, "hq_loss": 0.0}
+    acc = {"loss": 0.0, "policy_loss": 0.0, "wdl_loss": 0.0, "hq_loss": 0.0, "grad_norm": 0.0}
+    with torch.no_grad():
+        init_params = [p.detach().float().clone() for p in model.parameters() if p.requires_grad]
+        w_norm = float(torch.sqrt(sum((p * p).sum() for p in init_params)).item())
 
     for _ in range(steps):
         idx = buffer.sample_indices(batch_size, rng, recency_power=recency_power)
@@ -724,19 +727,24 @@ def train_on_buffer(
         if scaler is not None:
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
-            nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            gn = float(nn.utils.clip_grad_norm_(model.parameters(), 1.0).item())
             scaler.step(optimizer)
             scaler.update()
         else:
             loss.backward()
-            nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            gn = float(nn.utils.clip_grad_norm_(model.parameters(), 1.0).item())
             optimizer.step()
 
-        for k in acc:
+        for k in ("loss", "policy_loss", "wdl_loss", "hq_loss"):
             acc[k] += m[k]
+        acc["grad_norm"] += gn
 
     for k in acc:
         acc[k] /= max(1, steps)
+    with torch.no_grad():
+        cur_params = [p.detach().float() for p in model.parameters() if p.requires_grad]
+        dw_norm = float(torch.sqrt(sum(((a - b) * (a - b)).sum() for a, b in zip(cur_params, init_params))).item())
+    acc["rel_dw_pct"] = 100.0 * dw_norm / max(w_norm, 1e-8)
     return acc
 
 
@@ -941,6 +949,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--lr", type=float, default=2.5e-4)
     p.add_argument("--min-lr", type=float, default=6e-5)
+    p.add_argument("--lr-warmup-iters", type=int, default=0, help="Linear LR warmup iterations from 0.2x->1.0x lr before cosine")
     p.add_argument(
         "--override-lr",
         action="store_true",
@@ -1121,8 +1130,9 @@ def main() -> None:
 
         optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
         lr_horizon = args.lr_schedule_iters if args.lr_schedule_iters > 0 else args.iterations
+        wu_iters = max(0, int(args.lr_warmup_iters))
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer, T_max=max(1, lr_horizon), eta_min=args.min_lr
+            optimizer, T_max=max(1, lr_horizon - wu_iters), eta_min=args.min_lr
         )
         buffer = ReplayBuffer(
             capacity=args.buffer_capacity,
@@ -1481,6 +1491,10 @@ def main() -> None:
                 eff_steps = int(round((new_samples * args.replay_ratio) / args.batch_size))
                 eff_steps = max(40, min(200, eff_steps))
 
+            if wu_iters > 0 and it <= wu_iters:
+                wu_lr = args.lr * (0.2 + 0.8 * (float(it) / float(wu_iters)))
+                for pg in optimizer.param_groups:
+                    pg["lr"] = wu_lr
             cur_lr = optimizer.param_groups[0]["lr"]
             t_tr = time.perf_counter()
             tr_stats = train_on_buffer(
@@ -1503,7 +1517,8 @@ def main() -> None:
                 st_val_weight=args.st_val_weight,
                 opp_aux_weight=args.opp_aux_weight,
             )
-            scheduler.step()
+            if wu_iters == 0 or it >= wu_iters:
+                scheduler.step()
             tr_sec = time.perf_counter() - t_tr
 
             # Continuous EMA update into CUDA-Graph-backed actor_model (zero stall!)
@@ -1700,7 +1715,8 @@ def main() -> None:
                 f"win={buffer.active_window_size():,}/{buffer.total_added:,}{shard_note}, "
                 f"dr={sp_stats['draw_rate']*100:.1f}%, H/B={sp_stats['heg_vs_bor_rate']*100:.0f}%{hist_log}) | "
                 f"tr={eff_steps}st/{tr_sec:.1f}s lr={cur_lr:.1e} loss={tr_stats['loss']:.4f} "
-                f"(pol={tr_stats['policy_loss']:.4f}, wdl={tr_stats['wdl_loss']:.4f}, hq={tr_stats['hq_loss']:.4f})"
+                f"(pol={tr_stats['policy_loss']:.4f}, wdl={tr_stats['wdl_loss']:.4f}, hq={tr_stats['hq_loss']:.4f}, "
+                f"gn={tr_stats['grad_norm']:.2f}, dW={tr_stats['rel_dw_pct']:.2f}%)"
                 f"{eval_str}"
             )
             with metrics_path.open("a", newline="", encoding="utf-8") as f:
